@@ -108,6 +108,22 @@ daemon configs, SSH lockout, DKMS, cert expiry) work the same on
 RHEL-family systems; Debian-specific checks (dpkg state, netplan)
 report `SKIP` there instead of guessing.
 
+### Install with Zypper (openSUSE / SLES)
+
+The same signed RPM repository works with Zypper — no separate
+package needed:
+
+```bash
+sudo zypper addrepo --refresh https://shuvo-halder.github.io/willitboot/rpm/ willitboot
+sudo zypper install willitboot
+sudo willitboot
+```
+
+Zypper will ask to trust the signing key on first refresh
+(fingerprint `0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE`).
+Same honest note as DNF: Debian-specific checks report `SKIP` on
+openSUSE/SLES, the rest work the same.
+
 ### Install the .deb
 
 Download `willitboot_0.4.0_all.deb` from the

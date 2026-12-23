@@ -46,6 +46,14 @@ sudo willitboot</pre>
 key as the APT repository. Most checks work on Fedora/RHEL/Rocky/Alma;
 Debian-specific checks (dpkg state, netplan) report SKIP there.</p>
 
+<h2>Install with Zypper (openSUSE / SLES)</h2>
+<pre>sudo zypper addrepo --refresh https://shuvo-halder.github.io/willitboot/rpm/ willitboot
+sudo zypper install willitboot
+sudo willitboot</pre>
+<p>Same signed RPM repository — Zypper will ask to trust the signing
+key on first refresh. Debian-specific checks report SKIP on
+openSUSE/SLES, the rest work the same.</p>
+
 <p class="muted">Signing key fingerprint:
 <code>0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE</code>
 (Shuvo Halder, willitboot apt repository)</p>
