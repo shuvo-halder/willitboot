@@ -5,17 +5,20 @@ Answers one question before you reboot a server: will it come back up?
 Read-only: never modifies the system. Python 3 stdlib only.
 """
 import argparse
+import datetime
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 SEVERITIES = ("ok", "info", "skip", "warn", "critical")
 
@@ -35,6 +38,8 @@ class Context:
     runner: object = None          # callable(argv, timeout) -> (rc, stdout, stderr)
     disk_usage: object = None      # callable(path) -> (total, used, free)
     statvfs: object = None         # callable(path) -> object with f_files/f_favail
+    now: object = None             # datetime override (tests); default: utcnow
+    tools: object = None           # set of tool names override (tests)
 
     @property
     def is_host(self):
@@ -64,6 +69,16 @@ class Context:
 
     def which(self, name):
         return shutil.which(name) if self.is_host else None
+
+    def has_tool(self, name):
+        if self.tools is not None:
+            return name in self.tools
+        return self.which(name) is not None
+
+    def utcnow(self):
+        if self.now is not None:
+            return self.now
+        return datetime.datetime.now(datetime.timezone.utc)
 
     def usage(self, path):
         if self.disk_usage is not None:
@@ -474,21 +489,75 @@ def check_ssh(ctx):
 
 
 # ---------------------------------------------------------------- network
+NETPLAN_RENDERERS = ("networkd", "NetworkManager")
+
+
+def parse_netplan(text, name="netplan.yaml"):
+    """Structural netplan check without a YAML dependency.
+
+    Catches the mistakes that actually break boot-time networking:
+    tabs (YAML forbids them), duplicate mapping keys at the same level
+    (last one silently wins / netplan may reject), unknown renderer
+    values, and a missing top-level 'network:' key.
+    """
+    out = []
+    if "\t" in text:
+        out.append(Finding("network", "critical",
+                           f"Tab character in {name} (YAML forbids tabs)",
+                           "netplan will fail; network may not come up after reboot.",
+                           f"Replace tabs with spaces in /etc/netplan/{name}, then: netplan generate"))
+    if not re.search(r"(?m)^network\s*:", text):
+        out.append(Finding("network", "warn", f"{name} has no 'network:' key",
+                           "", "Check the netplan file structure."))
+    for m in re.finditer(r"(?m)^(\s*)renderer\s*:\s*(\S+)", text):
+        if m.group(2) not in NETPLAN_RENDERERS:
+            out.append(Finding("network", "critical",
+                               f"Unknown netplan renderer '{m.group(2)}' in {name}",
+                               "netplan generate will fail; network may not come up after reboot.",
+                               "Use 'renderer: networkd' (servers) or 'renderer: NetworkManager' (desktops), then: netplan generate"))
+    for m in re.finditer(r"(?m)^\s*version\s*:\s*(\S+)", text):
+        if m.group(1) != "2":
+            out.append(Finding("network", "warn",
+                               f"netplan version '{m.group(1)}' in {name} (expected 2)",
+                               "", "Set 'version: 2' under the network: key."))
+    # Duplicate mapping keys at the same indent under the same parent.
+    seen = {}
+    stack = []  # (indent, key)
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip() or line.lstrip().startswith("- "):
+            continue
+        m = re.match(r"^( *)([A-Za-z0-9_.\-]+)\s*:(?:\s|$)", line)
+        if not m:
+            continue
+        indent, key = len(m.group(1)), m.group(2)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = tuple(k for _, k in stack)
+        ident = (path, indent, key)
+        if ident in seen:
+            out.append(Finding("network", "warn",
+                               f"Duplicate key '{key}' in {name} (lines {seen[ident]} and {lineno})",
+                               "YAML keeps only the last value; the earlier block is silently ignored.",
+                               f"Merge the two '{key}:' blocks in /etc/netplan/{name}, then: netplan generate"))
+        else:
+            seen[ident] = lineno
+        stack.append((indent, key))
+    return out
+
+
 def check_network(ctx):
     out = []
     netplan = ctx.p("etc/netplan")
     if netplan.is_dir():
         yamls = sorted(list(netplan.glob("*.yaml")) + list(netplan.glob("*.yml")))
         for y in yamls:
-            text = y.read_text(errors="replace")
-            if "\t" in text:
-                out.append(Finding("network", "critical",
-                                   f"Tab character in {y.name} (YAML forbids tabs)",
-                                   "netplan will fail; network may not come up after reboot.",
-                                   f"Replace tabs with spaces in /etc/netplan/{y.name}, then: netplan generate"))
-            if "network:" not in text:
-                out.append(Finding("network", "warn", f"{y.name} has no 'network:' key",
-                                   "", "Check the netplan file structure."))
+            try:
+                text = y.read_text(errors="replace")
+            except OSError as e:
+                out.append(skip("network", f"netplan {y.name}", f"Unreadable: {e}"))
+                continue
+            out.extend(parse_netplan(text, y.name))
         if yamls and not out:
             out.append(Finding("network", "ok", f"netplan files parse-clean ({len(yamls)})"))
     interfaces = ctx.read("etc/network/interfaces")
@@ -536,12 +605,349 @@ def check_packages(ctx):
             out.append(Finding("packages", "ok", "dpkg database clean"))
     elif not out:
         out.append(skip("packages", "Package state", "dpkg not available / fixture root."))
-    # mdadm degraded
+    return out
+
+
+# ---------------------------------------------------------------- EFI / Secure Boot
+EFI_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"  # EFI_GLOBAL_VARIABLE
+
+
+def parse_efi_boot_order(data):
+    """efivars BootOrder/BootCurrent: 4-byte attributes + uint16 entries."""
+    if not data or len(data) < 4:
+        return []
+    body = data[4:]
+    return [struct.unpack_from("<H", body, i)[0]
+            for i in range(0, len(body) - 1, 2)]
+
+
+def parse_secure_boot(data):
+    """efivars SecureBoot: 4-byte attributes + 1 byte (1 = enabled)."""
+    if not data or len(data) < 5:
+        return None
+    return data[4] != 0
+
+
+def _read_bytes(path):
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def check_efi(ctx):
+    efi = ctx.p("sys/firmware/efi")
+    if not efi.is_dir():
+        return [skip("efi", "EFI / Secure Boot",
+                     "No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.")]
+    out = []
+    efivars = efi / "efivars"
+    try:
+        efivars_empty = not efivars.is_dir() or not any(efivars.iterdir())
+    except OSError:
+        efivars_empty = True
+    if efivars_empty:
+        return [Finding("efi", "warn", "EFI firmware present but efivars not readable",
+                        "Boot entries cannot be verified; efivarfs may not be mounted.",
+                        "mount -t efivarfs efivarfs /sys/firmware/efi/efivars, then: efibootmgr -v")]
+    order_data = _read_bytes(efivars / f"BootOrder-{EFI_GUID}")
+    order = parse_efi_boot_order(order_data) if order_data is not None else None
+    if order is None:
+        out.append(Finding("efi", "warn", "EFI BootOrder variable unreadable",
+                           "Cannot verify the firmware has a boot entry for this system.",
+                           "Check with: efibootmgr -v (as root)"))
+    elif not order:
+        out.append(Finding("efi", "critical", "EFI BootOrder is empty",
+                           "Firmware has no boot entries; machine may drop to a firmware setup/rescue screen.",
+                           "Recreate the entry: grub-install (or efibootmgr --create), then verify with efibootmgr -v"))
+    else:
+        missing = [n for n in order
+                   if not (efivars / f"Boot{n:04X}-{EFI_GUID}").exists()]
+        for n in missing[:5]:
+            out.append(Finding("efi", "warn",
+                               f"BootOrder references Boot{n:04X} but that entry is missing",
+                               "Firmware will skip/fail that entry at boot.",
+                               "Clean up with efibootmgr -v, then efibootmgr -b %04X -B if stale" % n))
+        current_data = _read_bytes(efivars / f"BootCurrent-{EFI_GUID}")
+        current = parse_efi_boot_order(current_data) if current_data else []
+        if current and current[0] not in order:
+            out.append(Finding("efi", "warn",
+                               f"Current boot entry Boot{current[0]:04X} is not in BootOrder",
+                               "Next boot may pick a different OS/entry than this one.",
+                               "Set the order explicitly: efibootmgr -o " +
+                               ",".join(f"{n:04X}" for n in order)))
+    sb = parse_secure_boot(_read_bytes(efivars / f"SecureBoot-{EFI_GUID}"))
+    if sb is True:
+        out.append(Finding("efi", "info", "Secure Boot is enabled",
+                           "Unsigned kernels/modules (e.g. some DKMS builds) will not load.", ""))
+    elif sb is False:
+        out.append(Finding("efi", "info", "Secure Boot is disabled", "", ""))
+    else:
+        out.append(skip("efi", "Secure Boot state", "SecureBoot variable not readable (needs root?)."))
+    if order and not any(f.severity in ("warn", "critical") for f in out):
+        out.append(Finding("efi", "ok",
+                           "EFI boot entries OK (BootOrder: " +
+                           ", ".join(f"{n:04X}" for n in order) + ")"))
+    return out
+
+
+# ---------------------------------------------------------------- storage: LVM / ZFS / mdadm
+def parse_pvs(text):
+    """Parse `pvs` output. Missing PVs show up as [unknown]."""
+    pvs = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] == "PV":
+            continue
+        pvs.append({"pv": parts[0], "vg": parts[1],
+                    "missing": parts[0] in ("[unknown]", "unknown")})
+    return pvs
+
+
+def parse_vgs(text):
+    """Parse `vgs` output. vg_attr char 4 = 'p' means partial VG."""
+    vgs = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] == "VG":
+            continue
+        attr = parts[4]
+        vgs.append({"vg": parts[0], "attr": attr,
+                    "partial": len(attr) > 3 and attr[3] == "p"})
+    return vgs
+
+
+def parse_lvs(text):
+    """Parse `lvs` output. lv_attr char 9 = health ('p' = partial)."""
+    lvs = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] == "LV":
+            continue
+        attr = parts[2]
+        lvs.append({"lv": parts[0], "vg": parts[1], "attr": attr,
+                    "partial": len(attr) > 8 and attr[8] == "p"})
+    return lvs
+
+
+def parse_zpool_status(text):
+    """Parse `zpool status`: list of {pool, state, errors}."""
+    pools = []
+    current = None
+    for line in text.splitlines():
+        m = re.match(r"\s*pool:\s*(\S+)", line)
+        if m:
+            current = {"pool": m.group(1), "state": "UNKNOWN", "errors": ""}
+            pools.append(current)
+            continue
+        if current is None:
+            continue
+        m = re.match(r"\s*state:\s*(\S+)", line)
+        if m:
+            current["state"] = m.group(1)
+        m = re.match(r"\s*errors:\s*(.+)", line)
+        if m:
+            current["errors"] = m.group(1).strip()
+    return pools
+
+
+def check_storage(ctx):
+    out = []
+    checked = []
+    # mdadm (fixture-friendly via /proc/mdstat)
     mdstat = ctx.read("proc/mdstat")
-    if mdstat and re.search(r"\[[U_]*_[U_]*\]", mdstat):
-        out.append(Finding("packages", "warn", "mdadm RAID array is degraded",
-                           "A disk is missing/failed; reboot may not assemble the array cleanly.",
-                           "cat /proc/mdstat; mdadm --detail --scan"))
+    if mdstat:
+        if re.search(r"\[[U_]*_[U_]*\]", mdstat):
+            out.append(Finding("storage", "warn", "mdadm RAID array is degraded",
+                               "A disk is missing/failed; reboot may not assemble the array cleanly.",
+                               "cat /proc/mdstat; mdadm --detail --scan"))
+        elif re.search(r"(?m)^md\d+\s*:", mdstat):
+            checked.append("mdadm")
+    if not ctx.is_host and ctx.tools is None:
+        if not out:
+            out.append(skip("storage", "LVM/ZFS health",
+                            "Not checked against a fixture root (needs live pvs/zpool)."))
+        return out
+    # LVM
+    if ctx.has_tool("pvs"):
+        checked.append("LVM")
+        rc, stdout, stderr = ctx.run(["pvs"], timeout=15)
+        for pv in parse_pvs(stdout):
+            if pv["missing"]:
+                out.append(Finding("storage", "critical",
+                                   f"LVM physical volume missing in VG '{pv['vg']}'",
+                                   "The volume group may not activate at boot; filesystems on it will not mount.",
+                                   "Reconnect the disk, or if it is gone for good: "
+                                   f"vgreduce --removemissing --force {pv['vg']} (check lvscan first)"))
+        if "Couldn't find device" in stderr:
+            out.append(Finding("storage", "critical",
+                               "LVM cannot find a device referenced by a VG",
+                               stderr.strip().splitlines()[0][:200],
+                               "Reconnect the disk or run: vgreduce --removemissing --force <vg>"))
+        if ctx.has_tool("vgs"):
+            rc, stdout, _ = ctx.run(["vgs"], timeout=15)
+            for vg in parse_vgs(stdout):
+                if vg["partial"]:
+                    out.append(Finding("storage", "warn",
+                                       f"LVM volume group '{vg['vg']}' is partial",
+                                       "Some PVs are missing; LVs may activate degraded or not at all.",
+                                       f"pvs; vgs {vg['vg']} — reconnect the missing disk before rebooting"))
+        if ctx.has_tool("lvs"):
+            rc, stdout, _ = ctx.run(["lvs"], timeout=15)
+            for lv in parse_lvs(stdout):
+                if lv["partial"]:
+                    out.append(Finding("storage", "warn",
+                                       f"LVM logical volume '{lv['vg']}/{lv['lv']}' is partial",
+                                       "Part of this LV is on a missing disk; it may not activate at boot.",
+                                       "lvs -o +devices; restore/replace the missing PV"))
+    # ZFS
+    if ctx.has_tool("zpool"):
+        rc, stdout, _ = ctx.run(["zpool", "status"], timeout=20)
+        pools = parse_zpool_status(stdout)
+        if pools:
+            checked.append("ZFS")
+        for pool in pools:
+            state = pool["state"]
+            if state in ("FAULTED", "UNAVAIL"):
+                out.append(Finding("storage", "critical",
+                                   f"ZFS pool '{pool['pool']}' is {state}",
+                                   "Pool may not import at boot; its datasets will not mount.",
+                                   f"zpool status {pool['pool']} — replace/reconnect the failed device"))
+            elif state == "DEGRADED":
+                out.append(Finding("storage", "warn",
+                                   f"ZFS pool '{pool['pool']}' is DEGRADED",
+                                   "Redundancy is reduced; another disk failure could lose the pool.",
+                                   f"zpool status {pool['pool']} — replace the faulted device and resilver"))
+            elif state == "OFFLINE":
+                out.append(Finding("storage", "warn",
+                                   f"ZFS pool '{pool['pool']}' has offline device(s)",
+                                   "", f"zpool status {pool['pool']}; zpool online {pool['pool']} <device>"))
+            if pool["errors"] and "No known data errors" not in pool["errors"]:
+                out.append(Finding("storage", "warn",
+                                   f"ZFS pool '{pool['pool']}' reports data errors",
+                                   pool["errors"][:200],
+                                   f"zpool status -v {pool['pool']}; restore affected files from backup"))
+    if checked and not any(f.severity in ("warn", "critical") for f in out):
+        out.append(Finding("storage", "ok",
+                           "Storage health OK (" + ", ".join(checked) + ")"))
+    elif not checked and not out:
+        out.append(skip("storage", "LVM/ZFS/mdadm health",
+                        "No pvs/zpool tools and no mdadm arrays found."))
+    return out
+
+
+# ---------------------------------------------------------------- TLS cert expiry
+CERT_DIRS = ("etc/letsencrypt/live", "etc/nginx/ssl", "etc/ssl/certs")
+CERT_SCAN_CAP = 200
+
+
+def classify_cert_expiry(not_after, now):
+    """-> (severity, days_left). Expired/<7d critical, <30d warn."""
+    days = (not_after - now).days
+    if days < 7:
+        return "critical", days
+    if days < 30:
+        return "warn", days
+    return "ok", days
+
+
+def parse_cert_not_after(path):
+    """Expiry of the first cert in a PEM file, stdlib only. None if unreadable."""
+    try:
+        info = ssl._ssl._test_decode_cert(str(path))
+    except Exception:
+        return None, ""
+    raw = info.get("notAfter", "")
+    try:
+        dt = datetime.datetime.strptime(" ".join(raw.split()),
+                                        "%b %d %H:%M:%S %Y %Z")
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None, ""
+    cn = ""
+    for rdn in info.get("subject", ()):
+        for key, value in rdn:
+            if key == "commonName":
+                cn = value
+    if not cn:
+        sans = [v for k, v in info.get("subjectAltName", ()) if k == "DNS"]
+        cn = sans[0] if sans else ""
+    return dt, cn
+
+
+def find_cert_files(ctx):
+    files = []
+    for rel in CERT_DIRS:
+        base = ctx.p(rel)
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if len(files) >= CERT_SCAN_CAP:
+                return files, True
+            if not p.is_file() or p.is_symlink():
+                # /etc/ssl/certs symlinks are the CA bundle (managed by
+                # ca-certificates); local service certs are regular files.
+                continue
+            if p.suffix.lower() not in (".pem", ".crt", ".cer"):
+                continue
+            if "privkey" in p.name or p.name.endswith("-key.pem"):
+                continue
+            if rel == "etc/letsencrypt/live" and p.name not in ("cert.pem", "fullchain.pem"):
+                continue
+            files.append(p)
+    # letsencrypt: prefer cert.pem over fullchain.pem for the same domain
+    cert_dirs = {p.parent for p in files if p.name == "cert.pem"}
+    files = [p for p in files
+             if not (p.name == "fullchain.pem" and p.parent in cert_dirs)]
+    return files, False
+
+
+def check_certs(ctx):
+    files, truncated = find_cert_files(ctx)
+    if not files:
+        return [skip("certs", "TLS certificate expiry",
+                     "No local TLS certificates found in /etc/letsencrypt/live, /etc/nginx/ssl or /etc/ssl/certs.")]
+    out = []
+    now = ctx.utcnow()
+    checked = 0
+    soonest = None  # (days, label)
+    for p in files:
+        try:
+            head = p.read_bytes()[:4096]
+        except OSError:
+            continue
+        if b"BEGIN CERTIFICATE" not in head:
+            continue
+        not_after, cn = parse_cert_not_after(p)
+        if not_after is None:
+            continue
+        checked += 1
+        label = cn or p.name
+        sev, days = classify_cert_expiry(not_after, now)
+        if soonest is None or days < soonest[0]:
+            soonest = (days, label)
+        if sev == "ok":
+            continue
+        rel = "/" + str(p.relative_to(ctx.root)) if ctx.is_host else str(p)
+        if days < 0:
+            title = f"TLS certificate for {label} EXPIRED {-days} day(s) ago"
+        else:
+            title = f"TLS certificate for {label} expires in {days} day(s)"
+        out.append(Finding("certs", sev, title,
+                           f"{rel} — expires {not_after.date().isoformat()}; "
+                           "services using it will fail TLS after expiry (and may refuse to start).",
+                           "Renew it: certbot renew (Let's Encrypt) or reissue from your CA, then reload the service"))
+    if truncated:
+        out.append(Finding("certs", "info",
+                           f"Certificate scan capped at {CERT_SCAN_CAP} files",
+                           "Some certificates were not checked.", ""))
+    if checked and not any(f.severity in ("warn", "critical") for f in out):
+        out.append(Finding("certs", "ok",
+                           f"{checked} TLS certificate(s) valid 30+ days "
+                           f"(soonest: {soonest[1]} in {soonest[0]}d)"))
+    elif not checked and not out:
+        out.append(skip("certs", "TLS certificate expiry",
+                        "Certificate files found but none could be parsed."))
     return out
 
 
@@ -549,11 +955,14 @@ CHECKS = [
     ("fstab", check_fstab),
     ("crypttab", check_crypttab),
     ("boot", check_boot),
+    ("efi", check_efi),
     ("disk", check_disk),
+    ("storage", check_storage),
     ("systemd", check_systemd),
     ("services", check_services),
     ("ssh", check_ssh),
     ("network", check_network),
+    ("certs", check_certs),
     ("packages", check_packages),
 ]
 

@@ -1,3 +1,18 @@
+willitboot (0.2.0) unstable; urgency=medium
+
+  * New efi check: EFI BootOrder/BootCurrent entries and Secure Boot
+    state from efivars; legacy BIOS skips cleanly.
+  * New storage check: LVM missing PV / partial VG / partial LV,
+    ZFS pool DEGRADED/FAULTED/UNAVAIL and data errors, mdadm
+    degraded arrays (moved from packages check).
+  * New certs check: TLS certificate expiry scan of
+    /etc/letsencrypt/live, /etc/nginx/ssl and /etc/ssl/certs
+    (warn <30 days, critical expired/<7 days).
+  * Netplan structural check extended: duplicate keys and unknown
+    renderer values, on top of the existing tab detection.
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 16:05:00 +0600
+
 willitboot (0.1.0) unstable; urgency=medium
 
   * Initial release: pre-reboot safety checks for fstab/crypttab,

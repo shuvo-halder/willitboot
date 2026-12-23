@@ -219,5 +219,271 @@ class TestVerdictAndCli(unittest.TestCase):
         self.assertEqual(data["verdict"], "DO NOT REBOOT")
 
 
+class TestEfi(unittest.TestCase):
+    def efi_root(self, order=(1, 0), current=1, secure_boot=1, entries=(0, 1)):
+        import struct
+        root = good_root()
+        ev = root / "sys/firmware/efi/efivars"
+        ev.mkdir(parents=True)
+        g = w.EFI_GUID
+        (ev / f"BootOrder-{g}").write_bytes(
+            b"\x07\x00\x00\x00" + b"".join(struct.pack("<H", n) for n in order))
+        (ev / f"BootCurrent-{g}").write_bytes(
+            b"\x07\x00\x00\x00" + struct.pack("<H", current))
+        (ev / f"SecureBoot-{g}").write_bytes(b"\x07\x00\x00\x00" + bytes([secure_boot]))
+        for n in entries:
+            (ev / f"Boot{n:04X}-{g}").write_bytes(b"\x07\x00\x00\x00\x01\x00")
+        return root
+
+    def test_legacy_bios_skip_not_failure(self):
+        f = w.check_efi(ctx_for(good_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_efi_ok_secure_boot_on(self):
+        f = w.check_efi(ctx_for(self.efi_root()))
+        self.assertIn("ok", severities(f))
+        self.assertTrue(any("Secure Boot is enabled" in x.title for x in f))
+        self.assertNotIn("warn", severities(f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_secure_boot_off_is_info(self):
+        f = w.check_efi(ctx_for(self.efi_root(secure_boot=0)))
+        self.assertTrue(any(x.severity == "info" and "disabled" in x.title for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_empty_boot_order_critical(self):
+        f = w.check_efi(ctx_for(self.efi_root(order=())))
+        self.assertIn("critical", severities(f))
+
+    def test_missing_boot_entry_warn(self):
+        f = w.check_efi(ctx_for(self.efi_root(entries=(0,))))
+        self.assertTrue(any("Boot0001" in x.title and x.severity == "warn" for x in f))
+
+    def test_current_not_in_order_warn(self):
+        f = w.check_efi(ctx_for(self.efi_root(order=(0,), current=1)))
+        self.assertTrue(any("not in BootOrder" in x.title for x in f))
+
+    def test_efivars_not_mounted_warn(self):
+        root = good_root({"sys/firmware/efi": None})
+        f = w.check_efi(ctx_for(root))
+        self.assertEqual(severities(f), ["warn"])
+
+    def test_parse_helpers(self):
+        import struct
+        data = b"\x07\x00\x00\x00" + struct.pack("<HH", 3, 1)
+        self.assertEqual(w.parse_efi_boot_order(data), [3, 1])
+        self.assertEqual(w.parse_efi_boot_order(b""), [])
+        self.assertTrue(w.parse_secure_boot(b"\x07\x00\x00\x00\x01"))
+        self.assertFalse(w.parse_secure_boot(b"\x07\x00\x00\x00\x00"))
+        self.assertIsNone(w.parse_secure_boot(b"\x07\x00"))
+
+
+PVS_OK = """  PV         VG   Fmt  Attr PSize   PFree
+  /dev/sda3  vg0  lvm2 a--  <99.00g <10.00g
+  /dev/sdb1  data lvm2 a--  465.76g  100.00g
+"""
+PVS_MISSING = """  PV         VG   Fmt  Attr PSize   PFree
+  /dev/sda3  vg0  lvm2 a--  <99.00g <10.00g
+  [unknown]  data lvm2 a-m  465.76g  100.00g
+"""
+VGS_PARTIAL = """  VG   #PV #LV #SN Attr   VSize   VFree
+  vg0    1   2   0 wz--n- <99.00g <10.00g
+  data   2   1   0 wz-pn- 564.76g  100.00g
+"""
+LVS_PARTIAL = """  LV   VG   Attr       LSize   Pool Origin Data%  Meta%  Move Log Cpy%Sync Convert
+  root vg0  -wi-ao---- <90.00g
+  data data -wi-a---p- 400.00g
+"""
+ZPOOL_DEGRADED = """  pool: tank
+ state: DEGRADED
+status: One or more devices has experienced an unrecoverable error.
+  scan: resilver in progress
+config:
+
+        NAME        STATE     READ WRITE CKSUM
+        tank        DEGRADED     0     0     0
+          raidz1-0  DEGRADED     0     0     0
+            sda     ONLINE       0     0     0
+            sdb     FAULTED      0     0     0  too many errors
+
+errors: No known data errors
+"""
+ZPOOL_OK = """  pool: tank
+ state: ONLINE
+  scan: scrub repaired 0B in 00:10:00 with 0 errors
+config:
+        NAME  STATE  READ WRITE CKSUM
+        tank  ONLINE     0     0     0
+
+errors: No known data errors
+"""
+
+
+class TestStorage(unittest.TestCase):
+    def test_parse_pvs(self):
+        self.assertEqual([p["missing"] for p in w.parse_pvs(PVS_OK)], [False, False])
+        missing = w.parse_pvs(PVS_MISSING)
+        self.assertTrue(missing[1]["missing"])
+        self.assertEqual(missing[1]["vg"], "data")
+
+    def test_parse_vgs_partial(self):
+        vgs = w.parse_vgs(VGS_PARTIAL)
+        self.assertFalse(vgs[0]["partial"])
+        self.assertTrue(vgs[1]["partial"])
+
+    def test_parse_lvs_partial(self):
+        lvs = w.parse_lvs(LVS_PARTIAL)
+        self.assertFalse(lvs[0]["partial"])
+        self.assertTrue(lvs[1]["partial"])
+
+    def test_parse_zpool_status(self):
+        pools = w.parse_zpool_status(ZPOOL_DEGRADED)
+        self.assertEqual(pools[0]["pool"], "tank")
+        self.assertEqual(pools[0]["state"], "DEGRADED")
+        self.assertEqual(w.parse_zpool_status(ZPOOL_OK)[0]["state"], "ONLINE")
+
+    def storage_ctx(self, outputs):
+        def runner(argv, timeout):
+            return outputs.get(argv[0], (0, "", ""))
+        return ctx_for(good_root(), runner=runner,
+                       tools={"pvs", "vgs", "lvs", "zpool"})
+
+    def test_storage_missing_pv_critical(self):
+        ctx = self.storage_ctx({"pvs": (0, PVS_MISSING, ""),
+                                "vgs": (0, VGS_PARTIAL, ""),
+                                "lvs": (0, LVS_PARTIAL, ""),
+                                "zpool": (0, ZPOOL_OK, "")})
+        f = w.check_storage(ctx)
+        self.assertIn("critical", severities(f))
+        self.assertTrue(any("partial" in x.title for x in f))
+
+    def test_storage_zfs_degraded_warn(self):
+        ctx = self.storage_ctx({"pvs": (0, PVS_OK, ""), "vgs": (0, "", ""),
+                                "lvs": (0, "", ""), "zpool": (0, ZPOOL_DEGRADED, "")})
+        f = w.check_storage(ctx)
+        self.assertIn("warn", severities(f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_storage_zfs_faulted_critical(self):
+        ctx = self.storage_ctx({"zpool": (0, ZPOOL_DEGRADED.replace("DEGRADED", "FAULTED", 1), "")})
+        ctx.tools = {"zpool"}
+        f = w.check_storage(ctx)
+        self.assertIn("critical", severities(f))
+
+    def test_storage_healthy_ok(self):
+        ctx = self.storage_ctx({"pvs": (0, PVS_OK, ""), "vgs": (0, "", ""),
+                                "lvs": (0, "", ""), "zpool": (0, ZPOOL_OK, "")})
+        f = w.check_storage(ctx)
+        self.assertEqual(severities(f), ["ok"])
+
+    def test_storage_fixture_skip(self):
+        f = w.check_storage(ctx_for(good_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_mdadm_degraded_warn(self):
+        root = good_root({"proc/mdstat":
+                          "md0 : active raid1 sda1[0] sdb1[1](F)\n"
+                          "      1048576 blocks [2/1] [U_]\n"})
+        f = w.check_storage(ctx_for(root))
+        self.assertIn("warn", severities(f))
+
+
+class TestCerts(unittest.TestCase):
+    def test_classify_expiry(self):
+        import datetime
+        now = datetime.datetime(2026, 12, 23, tzinfo=datetime.timezone.utc)
+        for days, sev in ((-5, "critical"), (0, "critical"), (6, "critical"),
+                          (7, "warn"), (29, "warn"), (30, "ok"), (90, "ok")):
+            got, left = w.classify_cert_expiry(
+                now + datetime.timedelta(days=days), now)
+            self.assertEqual(got, sev, days)
+            self.assertEqual(left, days)
+
+    def make_cert(self, root, rel, days, cn="example.com"):
+        import shutil, subprocess
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not available")
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        key = root / "tmp-key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                        "-keyout", str(key), "-out", str(p), "-days", str(days),
+                        "-nodes", "-subj", f"/CN={cn}"],
+                       check=True, capture_output=True)
+        key.unlink()
+        return p
+
+    def test_cert_expiring_soon_warn(self):
+        root = good_root()
+        self.make_cert(root, "etc/letsencrypt/live/example.com/cert.pem", 10)
+        # fullchain duplicate + privkey must not double-count
+        (root / "etc/letsencrypt/live/example.com/fullchain.pem").write_text(
+            (root / "etc/letsencrypt/live/example.com/cert.pem").read_text())
+        f = w.check_certs(ctx_for(root))
+        self.assertEqual(severities(f), ["warn"])
+        self.assertIn("example.com", f[0].title)
+
+    def test_cert_valid_ok(self):
+        root = good_root()
+        self.make_cert(root, "etc/nginx/ssl/site.crt", 90)
+        f = w.check_certs(ctx_for(root))
+        self.assertEqual(severities(f), ["ok"])
+
+    def test_no_certs_skip(self):
+        f = w.check_certs(ctx_for(good_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_ca_symlinks_skipped(self):
+        root = good_root()
+        self.make_cert(root, "etc/ssl/certs/local.pem", 90)
+        os.symlink("local.pem", root / "etc/ssl/certs/abc123.0")
+        files, truncated = w.find_cert_files(ctx_for(root))
+        self.assertEqual(len(files), 1)
+        self.assertFalse(truncated)
+
+
+class TestNetplan(unittest.TestCase):
+    GOOD = """network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      dhcp4: true
+    eth1:
+      dhcp4: false
+      addresses: [10.0.0.2/24]
+"""
+
+    def test_good_netplan_clean(self):
+        self.assertEqual(w.parse_netplan(self.GOOD, "50.yaml"), [])
+
+    def test_duplicate_key_warn(self):
+        text = self.GOOD + "  ethernets:\n    eth2:\n      dhcp4: true\n"
+        f = w.parse_netplan(text, "50.yaml")
+        self.assertTrue(any("Duplicate key 'ethernets'" in x.title for x in f))
+
+    def test_same_key_different_parent_ok(self):
+        # dhcp4 under eth0 and eth1 is not a duplicate
+        f = w.parse_netplan(self.GOOD, "50.yaml")
+        self.assertFalse(any("Duplicate" in x.title for x in f))
+
+    def test_bad_renderer_critical(self):
+        f = w.parse_netplan(self.GOOD.replace("networkd", "systemd-networkd"), "50.yaml")
+        self.assertIn("critical", severities(f))
+
+    def test_networkmanager_renderer_ok(self):
+        f = w.parse_netplan(self.GOOD.replace("networkd", "NetworkManager"), "50.yaml")
+        self.assertEqual(f, [])
+
+    def test_missing_network_key_warn(self):
+        f = w.parse_netplan("ethernets:\n  eth0:\n    dhcp4: true\n", "50.yaml")
+        self.assertIn("warn", severities(f))
+
+    def test_netplan_via_check_network(self):
+        root = good_root({"etc/netplan/50.yaml": self.GOOD.replace("networkd", "bogus")})
+        f = w.check_network(ctx_for(root))
+        self.assertIn("critical", severities(f))
+
+
 if __name__ == "__main__":
     unittest.main()
