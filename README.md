@@ -64,10 +64,30 @@ one command and answers one question: **will this machine come back?**
 
 ## Quick start
 
+### Install from the APT repository (recommended)
+
+Add the signed APT repository (hosted on GitHub Pages) once, then
+install and update willitboot like any other package:
+
+```bash
+curl -fsSL https://shuvo-halder.github.io/willitboot/key.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/willitboot.gpg
+echo "deb [signed-by=/usr/share/keyrings/willitboot.gpg] https://shuvo-halder.github.io/willitboot stable main" \
+  | sudo tee /etc/apt/sources.list.d/willitboot.list
+sudo apt update
+sudo apt install willitboot
+sudo willitboot
+```
+
+The repository signing key fingerprint is
+`0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE`
+(Shuvo Halder, willitboot apt repository).
+
 ### Install the .deb
 
-Download `willitboot_0.4.0_all.deb` (GitHub Releases are coming; until
-then, build it yourself with `make deb`, see below), then:
+Download `willitboot_0.4.0_all.deb` from the
+[GitHub Releases page](https://github.com/shuvo-halder/willitboot/releases),
+then:
 
 ```bash
 sudo apt install ./willitboot_0.4.0_all.deb
@@ -433,6 +453,20 @@ python3 -m unittest discover -s tests -v
 The suite (104 tests at v0.4.0) uses fixture rootfs trees built in temp
 directories (`make_root()` / `good_root()` in
 `tests/test_willitboot.py`), so tests never touch your real system.
+
+### Maintainer: updating the APT repository
+
+The APT repository lives in `docs/` and is served by GitHub Pages
+(`main:/docs`). After building a new `.deb` into `dist/`, regenerate
+and re-sign the repository metadata with one command (the signing key
+is kept outside this repo — never commit private key material):
+
+```bash
+make deb
+GNUPGHOME=~/workspace/open-source/willitboot-apt-gnupg \
+  packaging/update-apt-repo.sh
+git add docs && git commit -m "apt repo: willitboot X.Y.Z" && git push
+```
 
 ### Adding a check
 

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>willitboot — pre-reboot safety checker for Ubuntu/Debian/Kali</title>
+<style>
+  body { background:#0d1117; color:#e6edf3; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+         max-width:760px; margin:0 auto; padding:2.5rem 1.25rem; line-height:1.6; }
+  h1 { font-size:2rem; margin-bottom:.25rem; }
+  .pitch { color:#7ee787; font-size:1.05rem; }
+  h2 { margin-top:2rem; font-size:1.15rem; }
+  pre { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:1rem; overflow-x:auto; }
+  code { color:#a5d6ff; }
+  a { color:#58a6ff; }
+  .muted { color:#8b949e; font-size:.9rem; }
+</style>
+</head>
+<body>
+<h1>willitboot</h1>
+<p class="pitch">Will your server actually come back after reboot?</p>
+<p>willitboot is a read-only pre-reboot safety checker for Ubuntu, Debian
+and Kali. It checks fstab/crypttab UUIDs, kernel+initrd+grub, EFI and
+systemd-boot entries, UKI contents, disk/inode space, LVM/ZFS/mdadm
+health, DKMS modules, systemd units, daemon config validity, SSH
+lockout risk, network config, TLS cert expiry and dpkg state — then
+prints a plain-language verdict (SAFE / RISKY / DO NOT REBOOT) with a
+fix hint for every problem.</p>
+
+<h2>Install from this APT repository</h2>
+<pre>curl -fsSL https://shuvo-halder.github.io/willitboot/key.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/willitboot.gpg
+echo "deb [signed-by=/usr/share/keyrings/willitboot.gpg] https://shuvo-halder.github.io/willitboot stable main" \
+  | sudo tee /etc/apt/sources.list.d/willitboot.list
+sudo apt update
+sudo apt install willitboot
+sudo willitboot</pre>
+
+<p class="muted">Signing key fingerprint:
+<code>0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE</code>
+(Shuvo Halder, willitboot apt repository)</p>
+
+<h2>Links</h2>
+<ul>
+  <li><a href="https://github.com/shuvo-halder/willitboot">Source code on GitHub</a></li>
+  <li><a href="https://github.com/shuvo-halder/willitboot/releases">Releases (.deb downloads)</a></li>
+</ul>
+
+<p class="muted">MIT licensed. Python 3 standard library only, no
+dependencies, never modifies your system.</p>
+</body>
+</html>
