@@ -1,0 +1,17 @@
+Source: willitboot
+Section: admin
+Priority: optional
+Maintainer: Shuvo Halder <shuvo.halder1331@gmail.com>
+Build-Depends: debhelper-compat (= 13), python3
+Standards-Version: 4.6.2
+Homepage: https://github.com/shuvo-halder/willitboot
+
+Package: willitboot
+Architecture: all
+Depends: ${misc:Depends}, python3 (>= 3.8)
+Description: Pre-reboot safety checker for Ubuntu/Debian/Kali
+ willitboot answers one question before you reboot a server: will it
+ come back up? It checks fstab/crypttab UUIDs, kernel+initrd+grub,
+ disk/inode space, systemd units, service config validity, SSH
+ lockout risk, network config basics and dpkg state, then prints a
+ plain-language verdict with a fix hint for every problem. Read-only.

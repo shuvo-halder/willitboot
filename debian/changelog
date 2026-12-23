@@ -1,0 +1,8 @@
+willitboot (0.1.0) unstable; urgency=medium
+
+  * Initial release: pre-reboot safety checks for fstab/crypttab,
+    kernel/initrd/grub, disk/inodes, systemd units, service configs,
+    SSH lockout risk, network config and dpkg state.
+  * Plain-language verdict with exit codes, --json and --quiet modes.
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 15:20:00 +0600

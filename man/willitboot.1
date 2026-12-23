@@ -1,0 +1,60 @@
+.TH WILLITBOOT 1 "December 2026" "willitboot 0.1.0" "User Commands"
+.SH NAME
+willitboot \- pre-reboot safety checker for Ubuntu/Debian/Kali
+.SH SYNOPSIS
+.B willitboot
+[\fB\-\-json\fR] [\fB\-\-quiet\fR] [\fB\-\-no-color\fR]
+[\fB\-\-root\fR \fIPATH\fR] [\fB\-\-only\fR \fICHECKS\fR]
+.SH DESCRIPTION
+.B willitboot
+answers one question before you reboot a server: will it come back up?
+It checks fstab/crypttab device UUIDs, kernel + initrd + grub.cfg,
+disk and inode space, systemd units, sshd/nginx/apache/bind/postfix
+config validity, SSH lockout risk, network config basics and dpkg
+state, then prints a plain-language verdict (SAFE TO REBOOT / RISKY /
+DO NOT REBOOT) with a concrete fix hint for every problem.
+.PP
+willitboot is strictly read-only: it never modifies the system.
+.SH OPTIONS
+.TP
+.B \-\-json
+Machine-readable JSON output (verdict, exit code, findings).
+.TP
+.B \-\-quiet
+Only warnings, critical findings and the verdict. Cron-friendly.
+.TP
+.B \-\-no-color
+Disable ANSI colors.
+.TP
+.B \-\-root \fIPATH\fR
+Check a mounted root filesystem instead of / (rescue system, testing).
+.TP
+.B \-\-only \fICHECKS\fR
+Comma-separated subset: fstab,crypttab,boot,disk,systemd,services,ssh,network,packages.
+.TP
+.B \-\-version
+Print version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Safe to reboot.
+.TP
+.B 1
+Risky: warnings found, will probably boot.
+.TP
+.B 2
+Do not reboot: critical problems found.
+.SH EXAMPLES
+.TP
+Check before rebooting:
+.B sudo willitboot
+.TP
+Gate a scripted reboot:
+.B willitboot \-\-quiet && systemctl reboot
+.TP
+Check a disk mounted from a rescue system:
+.B willitboot \-\-root /mnt
+.SH AUTHOR
+Shuvo Halder.
+.SH LICENSE
+MIT.
