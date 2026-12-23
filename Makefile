@@ -20,7 +20,7 @@ uninstall:
 	rm -rf $(DESTDIR)$(PREFIX)/share/doc/willitboot
 
 deb:
-	./packaging/build-deb.sh
+	bash packaging/build-deb.sh
 
 clean:
 	rm -rf dist build __pycache__ tests/__pycache__

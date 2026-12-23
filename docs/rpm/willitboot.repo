@@ -1,0 +1,7 @@
+[willitboot]
+name=willitboot - pre-reboot safety checker
+baseurl=https://shuvo-halder.github.io/willitboot/rpm/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://shuvo-halder.github.io/willitboot/key.asc

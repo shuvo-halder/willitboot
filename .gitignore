@@ -3,3 +3,5 @@ build/
 dist/
 *.deb
 !docs/pool/**/*.deb
+*.rpm
+!docs/rpm/**/*.rpm

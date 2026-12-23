@@ -36,6 +36,16 @@ sudo apt update
 sudo apt install willitboot
 sudo willitboot</pre>
 
+<h2>Install from the DNF/RPM repository (Fedora / RHEL family)</h2>
+<pre>sudo curl -fsSL https://shuvo-halder.github.io/willitboot/rpm/willitboot.repo \
+  -o /etc/yum.repos.d/willitboot.repo
+sudo dnf install willitboot
+sudo willitboot</pre>
+<p>Package and repository metadata are GPG-signed
+(<code>gpgcheck=1</code>, <code>repo_gpgcheck=1</code>) with the same
+key as the APT repository. Most checks work on Fedora/RHEL/Rocky/Alma;
+Debian-specific checks (dpkg state, netplan) report SKIP there.</p>
+
 <p class="muted">Signing key fingerprint:
 <code>0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE</code>
 (Shuvo Halder, willitboot apt repository)</p>

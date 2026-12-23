@@ -83,6 +83,31 @@ The repository signing key fingerprint is
 `0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE`
 (Shuvo Halder, willitboot apt repository).
 
+### Install from the DNF/RPM repository (Fedora / RHEL family)
+
+A signed RPM repository is hosted next to the APT one on GitHub Pages.
+On Fedora, RHEL, Rocky Linux, AlmaLinux or similar:
+
+```bash
+sudo curl -fsSL https://shuvo-halder.github.io/willitboot/rpm/willitboot.repo \
+  -o /etc/yum.repos.d/willitboot.repo
+sudo dnf install willitboot
+sudo willitboot
+```
+
+(On Fedora you can equivalently use
+`sudo dnf config-manager addrepo --from-repofile=https://shuvo-halder.github.io/willitboot/rpm/willitboot.repo`.)
+Both the package and the repository metadata are GPG-signed
+(`gpgcheck=1`, `repo_gpgcheck=1`) with the same key as the APT
+repository, fingerprint
+`0A1B 4585 A120 FE8B 7332 C9C3 9EE2 5C7C E5CD DEDE`.
+
+Honest note: the checks are Debian-family oriented. Most of them
+(fstab/crypttab, EFI/systemd-boot/UKI, disk, LVM/ZFS/mdadm, systemd,
+daemon configs, SSH lockout, DKMS, cert expiry) work the same on
+RHEL-family systems; Debian-specific checks (dpkg state, netplan)
+report `SKIP` there instead of guessing.
+
 ### Install the .deb
 
 Download `willitboot_0.4.0_all.deb` from the
@@ -375,9 +400,14 @@ Or cron:
 
 ## Supported systems
 
-- **Ubuntu, Debian, Kali Linux** (and close Debian-family derivatives).
+- **Ubuntu, Debian, Kali Linux** (and close Debian-family derivatives)
+  via the APT repository or the `.deb`.
+- **Fedora, RHEL, Rocky Linux, AlmaLinux** (and close RHEL-family
+  derivatives) via the DNF/RPM repository. Most checks work there;
+  Debian-specific ones (dpkg state, netplan) report `SKIP`.
 - **Python ≥ 3.8** — the only dependency. The .deb declares
-  `Depends: python3 (>= 3.8)`, architecture `all`.
+  `Depends: python3 (>= 3.8)`, architecture `all`; the RPM declares
+  `Requires: python3 >= 3.8`, architecture `noarch`.
 - Works on bare metal, VMs, and VPSs. In containers, host-boot checks
   skip gracefully and the remaining checks still run.
 - Legacy BIOS and UEFI systems are both supported; the `efi` check
@@ -466,6 +496,21 @@ make deb
 GNUPGHOME=~/workspace/open-source/willitboot-apt-gnupg \
   packaging/update-apt-repo.sh
 git add docs && git commit -m "apt repo: willitboot X.Y.Z" && git push
+```
+
+### Maintainer: updating the RPM repository
+
+The signed DNF/RPM repository lives in `docs/rpm/` (same GitHub Pages
+site). Bump `Version:` in `packaging/willitboot.spec` to match the
+release, then one command builds the `.rpm`, signs it, regenerates
+`repodata/` with `createrepo_c` and signs `repomd.xml` (needs the
+`rpm` and `createrepo-c` tools; the signing key is the same one as
+the APT repository, kept outside this repo):
+
+```bash
+GNUPGHOME=~/workspace/open-source/willitboot-apt-gnupg \
+  packaging/update-rpm-repo.sh
+git add docs packaging/willitboot.spec && git commit -m "rpm repo: willitboot X.Y.Z" && git push
 ```
 
 ### Adding a check
