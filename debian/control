@@ -15,5 +15,7 @@ Description: Pre-reboot safety checker for Ubuntu/Debian/Kali
  BootOrder/Secure Boot, systemd-boot entries, UKI contents, ESP space,
  disk/inode space, LVM thin-pool/ZFS pool+snapshot space/mdadm
  health, DKMS modules, systemd units, service config validity, SSH lockout risk,
- network config, TLS cert expiry and dpkg state, then prints a
- plain-language verdict with a fix hint for every problem. Read-only.
+ network config, TLS cert expiry, SELinux/AppArmor, time sync, swap,
+ mdadm/LVM config, boot dependencies and dpkg state, then prints a
+ plain-language verdict with a fix hint for every problem. Read-only
+ by default; opt-in --fix, daily timer, notifications, run history.

@@ -49,7 +49,15 @@ def good_root(extra=None):
         "root/.ssh/authorized_keys": "ssh-ed25519 AAAA test\n",
     }
     files.update(extra or {})
-    return make_root(files)
+    root = make_root(files)
+    # Healthy .ssh permissions regardless of the test runner's umask.
+    ssh_dir = root / "root/.ssh"
+    if ssh_dir.is_dir():
+        os.chmod(ssh_dir, 0o700)
+        keys = ssh_dir / "authorized_keys"
+        if keys.exists():
+            os.chmod(keys, 0o600)
+    return root
 
 
 def ctx_for(root, **kw):
@@ -864,3 +872,400 @@ class TestUki(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestConfig(unittest.TestCase):
+    def test_disable_and_ignore_and_threshold(self):
+        root = good_root({"etc/willitboot.conf":
+                          "[checks]\ndisable = ssh\n"
+                          "[ignore]\npatterns = duplicate mountpoint\n"
+                          "[thresholds]\ndisk_warn = 30\n"})
+        ctx = ctx_for(root)
+        f = w.run_checks(ctx, only={"ssh", "disk", "fstab"})
+        self.assertFalse(any(x.check == "ssh" for x in f))
+        self.assertTrue(any("disabled by config" in x.title for x in f))
+        self.assertTrue(any(x.check == "disk" and x.severity == "warn" for x in f))
+
+    def test_ignore_downgrades(self):
+        root = good_root({"etc/fstab": GOOD_FSTAB + "UUID=root-uuid /data ext4 defaults 0 2\n",
+                          "etc/willitboot.conf": "[ignore]\npatterns = Duplicate mountpoint\n"})
+        f = w.run_checks(ctx_for(root), only={"fstab"})
+        dup = [x for x in f if "Duplicate" in x.title]
+        self.assertEqual(dup[0].severity, "info")
+        self.assertIn("ignored via config", dup[0].detail)
+
+    def test_invalid_config_warns_not_crashes(self):
+        root = good_root({"etc/willitboot.conf": "not [ini at all\n"})
+        f = w.run_checks(ctx_for(root), only={"fstab"})
+        self.assertTrue(any(x.check == "config" and x.severity == "warn" for x in f))
+
+    def test_unknown_check_and_threshold_warn(self):
+        root = good_root({"etc/willitboot.conf":
+                          "[checks]\ndisable = nope\n[thresholds]\nbogus = 1\ndisk_warn = abc\n"})
+        f = w.load_config(ctx_for(root))
+        self.assertEqual(severities(f).count("warn"), 3)
+
+    def test_explicit_missing_config_warn(self):
+        ctx = ctx_for(good_root(), config_path="/nonexistent/willitboot.conf")
+        f = w.load_config(ctx)
+        self.assertEqual(severities(f), ["warn"])
+
+    def test_cert_threshold_wired(self):
+        import datetime
+        now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        exp = now + datetime.timedelta(days=20)
+        self.assertEqual(w.classify_cert_expiry(exp, now)[0], "warn")
+        self.assertEqual(w.classify_cert_expiry(exp, now, warn_days=10)[0], "ok")
+
+
+class TestSecurity(unittest.TestCase):
+    def test_skip_when_no_mac(self):
+        f = w.check_security(ctx_for(make_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_autorelabel_warn(self):
+        root = make_root({".autorelabel": "",
+                          "etc/selinux/config": "SELINUX=enforcing\n"})
+        f = w.check_security(ctx_for(root))
+        self.assertTrue(any("autorelabel" in x.title and x.severity == "warn" for x in f))
+
+    def test_selinux_mismatch_warn(self):
+        root = make_root({"etc/selinux/config": "SELINUX=enforcing\n",
+                          "sys/fs/selinux/enforce": "0\n"})
+        f = w.check_security(ctx_for(root))
+        self.assertTrue(any("permissive" in x.title and x.severity == "warn" for x in f))
+
+    def test_selinux_ok(self):
+        root = make_root({"etc/selinux/config": "SELINUX=enforcing\n",
+                          "sys/fs/selinux/enforce": "1\n"})
+        self.assertEqual(severities(w.check_security(ctx_for(root))), ["ok"])
+
+    def test_apparmor_not_enabled_warn(self):
+        root = make_root({"etc/apparmor.d/usr.bin.foo": "profile {}",
+                          "lib/systemd/system/apparmor.service": "[Unit]\n"})
+        f = w.check_security(ctx_for(root))
+        self.assertTrue(any("not enabled" in x.title for x in f))
+
+    def test_apparmor_enabled_ok_and_parser(self):
+        root = make_root({"etc/apparmor.d/usr.bin.foo": "profile {}",
+                          "etc/systemd/system/multi-user.target.wants/apparmor.service":
+                          ("link", "/lib/systemd/system/apparmor.service")})
+        self.assertIn("ok", severities(w.check_security(ctx_for(root))))
+        counts = w.parse_aa_status("10 profiles are loaded.\n8 profiles are in enforce mode.\n"
+                                   "2 profiles are in complain mode.\n")
+        self.assertEqual(counts, {"loaded": 10, "enforce": 8, "complain": 2})
+
+
+class TestTime(unittest.TestCase):
+    def test_skip(self):
+        self.assertEqual(severities(w.check_time(ctx_for(make_root()))), ["skip"])
+
+    def test_config_but_not_enabled_warn(self):
+        root = make_root({"etc/chrony/chrony.conf": "pool pool.ntp.org iburst\n"})
+        f = w.check_time(ctx_for(root))
+        self.assertTrue(any(x.severity == "warn" for x in f))
+
+    def test_enabled_ok(self):
+        root = make_root({"etc/chrony/chrony.conf": "server time.example.com\n",
+                          "etc/systemd/system/multi-user.target.wants/chrony.service":
+                          ("link", "/lib/systemd/system/chrony.service")})
+        f = w.check_time(ctx_for(root))
+        self.assertIn("ok", severities(f))
+        self.assertNotIn("warn", severities(f))
+
+    def test_not_synchronized_warn_via_runner(self):
+        root = make_root({"etc/systemd/timesyncd.conf": "[Time]\nNTP=time.example.com\n",
+                          "etc/systemd/system/multi-user.target.wants/systemd-timesyncd.service":
+                          ("link", "/lib/systemd/system/systemd-timesyncd.service")})
+        def runner(argv, timeout=10):
+            if argv[0] == "timedatectl":
+                return 0, "System clock synchronized: no\nRTC in local TZ: no\n", ""
+            return 1, "disabled\n", ""
+        f = w.check_time(ctx_for(root, runner=runner, tools={"timedatectl", "systemctl"}))
+        self.assertTrue(any("NOT synchronized" in x.title for x in f))
+
+
+class TestSwap(unittest.TestCase):
+    def test_no_swap_info(self):
+        f = w.check_swap(ctx_for(good_root()))
+        self.assertIn("info", severities(f))
+
+    def test_missing_swap_uuid_critical(self):
+        root = good_root({"etc/fstab": GOOD_FSTAB + "UUID=gone-swap none swap sw 0 0\n",
+                          "dev/disk/by-uuid/.keep": ""})
+        f = w.check_swap(ctx_for(root))
+        self.assertIn("critical", severities(f))
+
+    def test_missing_swap_file_warn(self):
+        root = good_root({"etc/fstab": GOOD_FSTAB + "/swapfile none swap sw 0 0\n"})
+        f = w.check_swap(ctx_for(root))
+        self.assertTrue(any("Swap file" in x.title and x.severity == "warn" for x in f))
+
+    def test_healthy_swap_ok(self):
+        root = good_root({"etc/fstab": GOOD_FSTAB + "/swapfile none swap sw 0 0\n",
+                          "swapfile": "x",
+                          "proc/swaps": "Filename Type Size Used Priority\n/swapfile file 100 0 -2\n"})
+        f = w.check_swap(ctx_for(root))
+        self.assertIn("ok", severities(f))
+        self.assertNotIn("warn", severities(f))
+
+    def test_configured_not_active_warn_and_zram_info(self):
+        root = good_root({"etc/fstab": GOOD_FSTAB + "/swapfile none swap sw 0 0\n",
+                          "swapfile": "x",
+                          "proc/swaps": "Filename Type Size Used Priority\n/dev/zram0 partition 100 0 100\n",
+                          "proc/sys/vm/swappiness": "100\n"})
+        f = w.check_swap(ctx_for(root))
+        self.assertTrue(any("not active" in x.title for x in f))
+        self.assertTrue(any("zram" in x.title for x in f))
+        self.assertTrue(any("swappiness=100" in x.title for x in f))
+
+
+class TestRaidconf(unittest.TestCase):
+    def test_skip(self):
+        self.assertEqual(severities(w.check_raidconf(ctx_for(make_root()))), ["skip"])
+
+    def test_arrays_without_conf_warn(self):
+        root = make_root({"proc/mdstat": "md0 : active raid1 sda1[0] sdb1[1]\n"})
+        self.assertIn("warn", severities(w.check_raidconf(ctx_for(root))))
+
+    def test_mdadm_conf_ok_and_parser(self):
+        root = make_root({"etc/mdadm.conf":
+                          "DEVICE partitions\nARRAY /dev/md0 UUID=aaaa:bbbb:cccc:dddd\n"})
+        self.assertIn("ok", severities(w.check_raidconf(ctx_for(root))))
+        arrays, devices = w.parse_mdadm_conf("ARRAY /dev/md0 UUID=aa:bb\nDEVICE partitions\n")
+        self.assertEqual(arrays[0]["uuid"], "aabb")
+        self.assertEqual(devices, ["partitions"])
+
+    def test_stale_array_warn_via_runner(self):
+        root = make_root({"etc/mdadm.conf": "ARRAY /dev/md0 UUID=aaaa:bbbb\n"})
+        def runner(argv, timeout=10):
+            return 0, "ARRAY /dev/md0 metadata=1.2 UUID=cccc:dddd\n", ""
+        f = w.check_raidconf(ctx_for(root, runner=runner, tools={"mdadm"}))
+        self.assertTrue(any("not found" in x.title for x in f))
+
+    def test_lvm_filter_reject_warn(self):
+        root = make_root({"etc/lvm/lvm.conf":
+                          'global_filter = [ "r|/dev/sd.*|", "a|.*|" ]\n'})
+        f = w.check_raidconf(ctx_for(root))
+        self.assertTrue(any("filter rejects" in x.title for x in f))
+
+
+class TestBootdeps(unittest.TestCase):
+    def test_skip(self):
+        self.assertEqual(severities(w.check_bootdeps(ctx_for(make_root()))), ["skip"])
+
+    def test_mount_missing_device_critical(self):
+        root = make_root({"etc/systemd/system/boot.mount":
+                          "[Mount]\nWhat=/dev/disk/by-uuid/gone\nWhere=/boot\n",
+                          "dev/disk/by-uuid/.keep": ""})
+        # /dev/disk/by-uuid/gone path check
+        f = w.check_bootdeps(ctx_for(root))
+        self.assertIn("critical", severities(f))
+
+    def test_network_online_without_wait_warn(self):
+        root = make_root({"etc/systemd/system/app.service":
+                          "[Unit]\nWants=network-online.target\nAfter=network-online.target\n"
+                          "[Service]\nExecStart=/bin/true\n"})
+        f = w.check_bootdeps(ctx_for(root))
+        self.assertTrue(any("network-online" in x.title and x.severity == "warn" for x in f))
+
+    def test_healthy_ok_and_graphical_info(self):
+        root = make_root({"etc/systemd/system/app.service":
+                          "[Unit]\nAfter=network.target\n[Service]\nExecStart=/bin/true\n",
+                          "etc/systemd/system/default.target":
+                          ("link", "/lib/systemd/system/graphical.target")})
+        f = w.check_bootdeps(ctx_for(root))
+        self.assertIn("ok", severities(f))
+        self.assertTrue(any("graphical" in x.title for x in f))
+
+
+class TestFix(unittest.TestCase):
+    def test_ssh_not_enabled_has_fix_cmd(self):
+        root = good_root()
+        (root / "etc/systemd/system/multi-user.target.wants/ssh.service").unlink()
+        f = w.check_ssh(ctx_for(root))
+        crit = [x for x in f if x.severity == "critical"][0]
+        self.assertEqual(crit.fix_cmds, [["systemctl", "enable", "ssh"]])
+
+    def test_run_fixes_yes_executes_via_runner(self):
+        root = good_root()
+        (root / "etc/systemd/system/multi-user.target.wants/ssh.service").unlink()
+        calls = []
+        def runner(argv, timeout=10):
+            calls.append(argv)
+            return 0, "", ""
+        ctx = ctx_for(root, runner=runner)
+        findings = w.check_ssh(ctx)
+        out = []
+        results = w.run_fixes(ctx, findings, yes=True, out=out.append)
+        self.assertIn(["systemctl", "enable", "ssh"], calls)
+        self.assertTrue(results[0]["applied"] and results[0]["ok"])
+        self.assertTrue(any("dry-run" in line for line in out))
+
+    def test_run_fixes_prompt_no_skips(self):
+        root = good_root({"etc/hosts": "127.0.0.1 localhost\n"})
+        ctx = ctx_for(root)
+        findings = w.check_network(ctx)
+        results = w.run_fixes(ctx, findings, yes=False,
+                              input_fn=lambda prompt="": "n",
+                              out=lambda s: None)
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["applied"])
+        self.assertNotIn("server1", (root / "etc/hosts").read_text())
+
+    def test_append_hosts_fix(self):
+        root = good_root({"etc/hosts": "127.0.0.1 localhost\n"})
+        ctx = ctx_for(root)
+        findings = w.check_network(ctx)
+        results = w.run_fixes(ctx, findings, yes=True, out=lambda s: None)
+        self.assertTrue(results[0]["ok"])
+        self.assertIn("127.0.1.1 server1", (root / "etc/hosts").read_text())
+        # Idempotent: second run finds hostname present, no duplicate fix.
+        findings2 = w.check_network(ctx)
+        self.assertEqual(w.collect_fixes(findings2), [])
+
+    def test_chmod_fix_for_writable_keys(self):
+        root = good_root()
+        keys = root / "root/.ssh/authorized_keys"
+        os.chmod(keys, 0o666)
+        os.chmod(root / "root/.ssh", 0o777)
+        ctx = ctx_for(root)
+        findings = w.check_ssh(ctx)
+        self.assertTrue(any("group/world-writable" in x.title for x in findings))
+        results = w.run_fixes(ctx, findings, yes=True, out=lambda s: None)
+        self.assertTrue(all(r["ok"] for r in results))
+        self.assertEqual(keys.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((root / "root/.ssh").stat().st_mode & 0o777, 0o700)
+
+    def test_no_fixes_for_fstab_critical(self):
+        root = good_root({"etc/fstab": "UUID=gone / ext4 defaults 0 1\n"})
+        findings = w.check_fstab(ctx_for(root))
+        self.assertEqual(w.collect_fixes(findings), [])
+
+    def test_time_and_apparmor_fix_cmds(self):
+        root = make_root({"etc/chrony/chrony.conf": "pool pool.ntp.org\n",
+                          "etc/apparmor.d/usr.bin.foo": "profile {}",
+                          "lib/systemd/system/apparmor.service": "[Unit]\n"})
+        ctx = ctx_for(root)
+        tf = [x for x in w.check_time(ctx) if x.fix_cmds]
+        self.assertEqual(tf[0].fix_cmds, [["systemctl", "enable", "chrony"]])
+        sf = [x for x in w.check_security(ctx) if x.fix_cmds]
+        self.assertEqual(sf[0].fix_cmds, [["systemctl", "enable", "apparmor"]])
+
+    def test_fix_failure_reported(self):
+        ctx = ctx_for(good_root(),
+                      runner=lambda argv, timeout=10: (1, "", "boom"))
+        findings = [w.Finding("ssh", "critical", "x",
+                              fix_cmds=[["systemctl", "enable", "ssh"]])]
+        results = w.run_fixes(ctx, findings, yes=True, out=lambda s: None)
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("boom", results[0]["detail"])
+
+
+class TestTimer(unittest.TestCase):
+    def test_install_and_uninstall_fixture(self):
+        root = make_root()
+        ctx = ctx_for(root)
+        ok, msgs = w.install_timer(ctx)
+        self.assertTrue(ok)
+        service = (root / "etc/systemd/system/willitboot.service").read_text()
+        timer = (root / "etc/systemd/system/willitboot.timer").read_text()
+        self.assertIn("--quiet --json --notify", service)
+        self.assertIn("append:/var/log/willitboot.json", service)
+        self.assertIn("OnCalendar=daily", timer)
+        self.assertIn("RandomizedDelaySec", timer)
+        self.assertTrue(any("skipped systemctl" in m for m in msgs))
+        ok, msgs = w.uninstall_timer(ctx)
+        self.assertTrue(ok)
+        self.assertFalse((root / "etc/systemd/system/willitboot.timer").exists())
+
+    def test_cli_install_timer(self):
+        import io
+        from contextlib import redirect_stdout
+        root = make_root()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = w.main(["--install-timer", "--root", str(root)])
+        self.assertEqual(code, 0)
+        self.assertTrue((root / "etc/systemd/system/willitboot.timer").exists())
+
+
+class TestNotify(unittest.TestCase):
+    CONF = ("[notify]\nemail = admin@example.com\n"
+            "webhook_url = https://hooks.example.com/x\n"
+            "telegram_bot_token = SECRETTOKEN\ntelegram_chat_id = 12345\n")
+
+    def test_notify_all_channels_mocked(self):
+        root = good_root({"etc/willitboot.conf": self.CONF})
+        sent = {}
+        senders = {name: (lambda payload, n=name: sent.__setitem__(n, payload))
+                   for name in ("email", "webhook", "telegram")}
+        ctx = ctx_for(root, senders=senders)
+        findings = [w.Finding("ssh", "critical", "sshd not enabled",
+                              fix="systemctl enable ssh")]
+        results = w.send_notifications(ctx, findings, "DO NOT REBOOT", 2)
+        self.assertEqual({r["channel"] for r in results},
+                         {"email", "webhook", "telegram"})
+        self.assertTrue(all(r["ok"] for r in results))
+        self.assertIn("DO NOT REBOOT", sent["email"]["text"])
+        self.assertNotIn("SECRETTOKEN", sent["telegram"]["text"])
+
+    def test_notify_skipped_when_safe(self):
+        root = good_root({"etc/willitboot.conf": self.CONF})
+        ctx = ctx_for(root, senders={"email": lambda p: 1 / 0})
+        self.assertEqual(w.send_notifications(ctx, [], "SAFE TO REBOOT", 0), [])
+
+    def test_notify_failure_warns_not_crashes_and_hides_token(self):
+        root = good_root({"etc/willitboot.conf": self.CONF})
+        def boom(payload):
+            raise OSError("failed for SECRETTOKEN")
+        ctx = ctx_for(root, senders={"telegram": boom, "email": boom,
+                                     "webhook": boom})
+        findings = [w.Finding("disk", "warn", "full")]
+        results = w.send_notifications(ctx, findings, "RISKY", 1)
+        self.assertTrue(all(not r["ok"] for r in results))
+        self.assertNotIn("SECRETTOKEN", str(results))
+
+    def test_unknown_notify_key_warns(self):
+        root = good_root({"etc/willitboot.conf": "[notify]\nbogus = 1\n"})
+        f = w.load_config(ctx_for(root))
+        self.assertTrue(any("Unknown [notify] key" in x.title for x in f))
+
+
+class TestHistory(unittest.TestCase):
+    def test_record_and_diff(self):
+        root = good_root()
+        ctx = ctx_for(root)
+        f1 = [w.Finding("ssh", "critical", "sshd not enabled"),
+              w.Finding("disk", "warn", "full")]
+        diff1 = w.record_history(ctx, f1, "DO NOT REBOOT", 2)
+        self.assertIsNone(diff1["previous"])
+        f2 = [w.Finding("disk", "warn", "full"),
+              w.Finding("certs", "warn", "expiring")]
+        diff2 = w.record_history(ctx, f2, "RISKY", 1)
+        self.assertEqual(diff2["new"], ["certs: expiring"])
+        self.assertEqual(diff2["resolved"], ["ssh: sshd not enabled"])
+        lines = w.history_path(ctx).read_text().strip().splitlines()
+        self.assertEqual(len(lines), 2)
+
+    def test_history_cap_90(self):
+        root = make_root()
+        ctx = ctx_for(root)
+        for _ in range(95):
+            w.record_history(ctx, [], "SAFE TO REBOOT", 0)
+        lines = w.history_path(ctx).read_text().strip().splitlines()
+        self.assertEqual(len(lines), 90)
+
+    def test_cli_history_and_no_history(self):
+        import io
+        from contextlib import redirect_stdout
+        root = good_root()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            w.main(["--root", str(root), "--only", "fstab", "--history"])
+        self.assertIn("History:", buf.getvalue())
+        self.assertTrue(w.history_path(ctx_for(root)).exists())
+        root2 = good_root()
+        with redirect_stdout(io.StringIO()):
+            w.main(["--root", str(root2), "--only", "fstab", "--no-history"])
+        self.assertFalse(w.history_path(ctx_for(root2)).exists())

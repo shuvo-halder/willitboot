@@ -1,13 +1,13 @@
 Package: willitboot
-Version: 0.4.0
+Version: 0.6.0
 Architecture: all
 Maintainer: Shuvo Halder <shuvo.halder1331@gmail.com>
 Depends: python3 (>= 3.8)
-Filename: pool/main/w/willitboot/willitboot_0.4.0_all.deb
-Size: 29682
-MD5sum: 316b269358c20fd75b11888dde8da35b
-SHA1: 169571817878c6c7eb65b868c08b18f7ffb72745
-SHA256: fc0f4984f3199ec5cf5a068667195d545affa685012c1c284a27ebd734331b22
+Filename: pool/main/w/willitboot/willitboot_0.6.0_all.deb
+Size: 47366
+MD5sum: dbc51f1b146e84fdae14bdc5c2e310f6
+SHA1: 7d69710c061fda6cf1d33fdee0811604454dea46
+SHA256: 026feb8f35bd44225fa71f555baf844d16b1abd588eb3d0e64658872104c21e0
 Section: admin
 Priority: optional
 Homepage: https://github.com/shuvo-halder/willitboot
@@ -17,7 +17,8 @@ Description: Pre-reboot safety checker for Ubuntu/Debian/Kali
  BootOrder/Secure Boot, systemd-boot entries, UKI contents, ESP space,
  disk/inode space, LVM thin-pool/ZFS pool+snapshot space/mdadm
  health, DKMS modules, systemd units, sshd/nginx/apache/bind/postfix config validity,
- SSH lockout risk, network config, TLS cert expiry and dpkg
- state, then prints a plain-language verdict (SAFE / RISKY /
- DO NOT REBOOT) with a fix hint for every problem. Read-only.
+ SSH lockout risk, network config, TLS cert expiry, SELinux/AppArmor, time sync,
+ swap, mdadm/LVM config, boot dependencies and dpkg state, then prints a plain-language verdict (SAFE / RISKY /
+ DO NOT REBOOT) with a fix hint for every problem. Read-only by
+ default; opt-in --fix, daily timer, notifications, run history.
 

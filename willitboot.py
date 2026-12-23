@@ -2,7 +2,9 @@
 """willitboot - pre-reboot safety checker for Ubuntu/Debian/Kali.
 
 Answers one question before you reboot a server: will it come back up?
-Read-only: never modifies the system. Python 3 stdlib only.
+Read-only by default: checks never modify the system. The only writes
+are explicit opt-ins (--fix, --install-timer) plus a run-history file
+(--no-history to disable). Python 3 stdlib only.
 """
 import argparse
 import datetime
@@ -18,7 +20,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-__version__ = "0.4.0"
+__version__ = "0.6.0"
 
 SEVERITIES = ("ok", "info", "skip", "warn", "critical")
 
@@ -30,6 +32,13 @@ class Finding:
     title: str
     detail: str = ""
     fix: str = ""
+    # Optional SAFE auto-fix commands for --fix: list of argv lists.
+    # Two internal verbs are handled by the fix engine instead of exec:
+    #   ["append-hosts", hostname]  append 127.0.1.1 line to <root>/etc/hosts
+    #   ["chmod", "700", path]      os.chmod on path (already root-resolved)
+    # Only trivially safe, reversible fixes belong here — never
+    # fstab/grub/kernel/disk edits.
+    fix_cmds: list = field(default_factory=list)
 
 
 @dataclass
@@ -41,6 +50,16 @@ class Context:
     now: object = None             # datetime override (tests); default: utcnow
     tools: object = None           # set of tool names override (tests)
     kernel: object = None          # running-kernel override (tests)
+    config_path: object = None     # --config PATH (None = <root>/etc/willitboot.conf)
+    config: object = None          # loaded config dict (see load_config)
+    config_loaded: bool = False
+    config_findings: list = field(default_factory=list)
+    senders: object = None         # dict channel -> callable(payload) (tests)
+    euid: object = None            # effective-uid override (tests)
+
+    def threshold(self, name, default):
+        load_config(self)
+        return self.config["thresholds"].get(name, default)
 
     @property
     def is_host(self):
@@ -299,11 +318,11 @@ def check_disk(ctx):
             continue
         pct = used * 100 // total
         free_mb = free // (1024 * 1024)
-        if pct >= 98 or (label == "/boot" and free_mb < 50):
+        if pct >= ctx.threshold("disk_critical", 98) or (label == "/boot" and free_mb < ctx.threshold("boot_critical_mb", 50)):
             out.append(Finding("disk", "critical", f"{label} is {pct}% full ({free_mb} MB free)",
                                "Services may fail to start; kernel/initramfs updates will fail.",
                                f"Free space: apt autoremove, journalctl --vacuum-size=200M, check du -sh {label}/*"))
-        elif pct >= 90 or (label == "/boot" and free_mb < 150):
+        elif pct >= ctx.threshold("disk_warn", 90) or (label == "/boot" and free_mb < ctx.threshold("boot_warn_mb", 150)):
             out.append(Finding("disk", "warn", f"{label} is {pct}% full ({free_mb} MB free)",
                                "Getting tight; a kernel update or log burst could fill it.",
                                "Clean old kernels/logs: apt autoremove; journalctl --vacuum-time=7d"))
@@ -313,11 +332,11 @@ def check_disk(ctx):
             v = ctx.vfs(str(path))
             if getattr(v, "f_files", 0):
                 ipct = (v.f_files - v.f_favail) * 100 // v.f_files
-                if ipct >= 95:
+                if ipct >= ctx.threshold("inode_critical", 95):
                     out.append(Finding("disk", "critical", f"{label} inodes {ipct}% used",
                                        "New files cannot be created even with free space.",
                                        "Find inode hogs: df -i; du --inodes -d1 " + label))
-                elif ipct >= 85:
+                elif ipct >= ctx.threshold("inode_warn", 85):
                     out.append(Finding("disk", "warn", f"{label} inodes {ipct}% used", "",
                                        "Check for millions of small files (cache/sessions/mail queue)."))
         except OSError:
@@ -461,9 +480,17 @@ def check_ssh(ctx):
     opts = parse_sshd_config(ctx)
     enabled = ssh_enabled(ctx)
     if not enabled:
+        unit = "ssh"
+        for cand in ("sshd", "ssh"):
+            if any(ctx.exists(d, cand + ".service") for d in
+                   ("lib/systemd/system", "usr/lib/systemd/system",
+                    "etc/systemd/system")):
+                unit = cand
+                break
         out.append(Finding("ssh", "critical", "sshd is NOT enabled at boot",
                            "After reboot you may not be able to log in remotely (VPS lockout risk).",
-                           "systemctl enable ssh"))
+                           f"systemctl enable {unit}",
+                           fix_cmds=[["systemctl", "enable", unit]]))
     else:
         out.append(Finding("ssh", "ok", "sshd enabled at boot"))
     # authorized_keys
@@ -486,6 +513,25 @@ def check_ssh(ctx):
     else:
         out.append(Finding("ssh", "ok", "authorized_keys present",
                            f"PermitRootLogin={root_login}, PasswordAuthentication={pw_auth}."))
+    # StrictModes: sshd ignores keys if .ssh/authorized_keys are
+    # group/world-writable — a classic silent lockout after reboot.
+    for k in key_files:
+        if not k.is_file():
+            continue
+        for path, want in ((k.parent, 0o700), (k, 0o600)):
+            try:
+                mode = path.stat().st_mode & 0o777
+            except OSError:
+                continue
+            if mode & 0o022:
+                display = "/" + str(path.relative_to(ctx.root)) \
+                    if ctx.root != Path("/") else str(path)
+                out.append(Finding(
+                    "ssh", "warn",
+                    f"{display} is group/world-writable (mode {mode:03o})",
+                    "sshd StrictModes may ignore authorized_keys, locking you out.",
+                    f"chmod {want:03o} {display}",
+                    fix_cmds=[["chmod", f"{want:03o}", str(path)]]))
     return out
 
 
@@ -574,7 +620,8 @@ def check_network(ctx):
         out.append(Finding("network", "warn",
                            f"Hostname '{hostname}' not in /etc/hosts",
                            "sudo and some services may stall or warn after reboot.",
-                           f"Add '127.0.1.1 {hostname}' to /etc/hosts"))
+                           f"Add '127.0.1.1 {hostname}' to /etc/hosts",
+                           fix_cmds=[["append-hosts", hostname]]))
     resolv = ctx.p("etc/resolv.conf")
     if resolv.is_symlink() and not resolv.exists():
         out.append(Finding("network", "warn", "/etc/resolv.conf is a dangling symlink",
@@ -855,12 +902,12 @@ def check_systemd_boot(ctx):
     try:
         total, used, free = ctx.usage(str(esp))
         free_mb = free // (1024 * 1024)
-        if free_mb < 10:
+        if free_mb < ctx.threshold("esp_critical_mb", 10):
             out.append(Finding("efi", "critical",
                                f"ESP {mountpoint} has only {free_mb} MB free",
                                "The next kernel/bootloader update will fail to write to the ESP and may leave it unbootable.",
                                f"Remove old kernels from {mountpoint} (keep the running + one fallback), then: bootctl update"))
-        elif free_mb < 50:
+        elif free_mb < ctx.threshold("esp_warn_mb", 50):
             out.append(Finding("efi", "warn",
                                f"ESP {mountpoint} has only {free_mb} MB free",
                                "A kernel update (kernel + initrd) may not fit.",
@@ -1237,12 +1284,12 @@ CERT_DIRS = ("etc/letsencrypt/live", "etc/nginx/ssl", "etc/ssl/certs")
 CERT_SCAN_CAP = 200
 
 
-def classify_cert_expiry(not_after, now):
-    """-> (severity, days_left). Expired/<7d critical, <30d warn."""
+def classify_cert_expiry(not_after, now, warn_days=30, critical_days=7):
+    """-> (severity, days_left). Expired/<critical_days critical, <warn_days warn."""
     days = (not_after - now).days
-    if days < 7:
+    if days < critical_days:
         return "critical", days
-    if days < 30:
+    if days < warn_days:
         return "warn", days
     return "ok", days
 
@@ -1319,7 +1366,7 @@ def check_certs(ctx):
             continue
         checked += 1
         label = cn or p.name
-        sev, days = classify_cert_expiry(not_after, now)
+        sev, days = classify_cert_expiry(not_after, now, ctx.threshold("cert_warn_days", 30), ctx.threshold("cert_critical_days", 7))
         if soonest is None or days < soonest[0]:
             soonest = (days, label)
         if sev == "ok":
@@ -1339,7 +1386,7 @@ def check_certs(ctx):
                            "Some certificates were not checked.", ""))
     if checked and not any(f.severity in ("warn", "critical") for f in out):
         out.append(Finding("certs", "ok",
-                           f"{checked} TLS certificate(s) valid 30+ days "
+                           f"{checked} TLS certificate(s) valid {int(ctx.threshold('cert_warn_days', 30))}+ days "
                            f"(soonest: {soonest[1]} in {soonest[0]}d)"))
     elif not checked and not out:
         out.append(skip("certs", "TLS certificate expiry",
@@ -1448,6 +1495,568 @@ def check_dkms(ctx):
     return out
 
 
+# ---------------------------------------------------------------- config file
+DEFAULT_THRESHOLDS = {
+    "disk_warn": 90, "disk_critical": 98,
+    "boot_warn_mb": 150, "boot_critical_mb": 50,
+    "inode_warn": 85, "inode_critical": 95,
+    "cert_warn_days": 30, "cert_critical_days": 7,
+    "esp_warn_mb": 50, "esp_critical_mb": 10,
+}
+
+
+def load_config(ctx):
+    """Load /etc/willitboot.conf (or --config) into ctx.config.
+
+    INI format:
+      [checks]    disable = ssh,dkms
+      [ignore]    patterns = substring,other substring
+      [thresholds] disk_warn = 85 ...
+    A missing default config is fine; an explicitly named missing or
+    invalid config is a warn finding, never a crash.
+    """
+    import configparser
+    if ctx.config_loaded:
+        return ctx.config_findings
+    ctx.config_loaded = True
+    explicit = ctx.config_path is not None
+    path = Path(ctx.config_path) if explicit else ctx.p("etc/willitboot.conf")
+    # --config with a relative/absolute host path is used as given;
+    # the default lives under --root.
+    cfg = {"disable": set(), "ignore": [], "thresholds": dict(DEFAULT_THRESHOLDS),
+           "notify": {}}
+    ctx.config = cfg
+    if not path.is_file():
+        if explicit:
+            ctx.config_findings.append(Finding(
+                "config", "warn", f"Config file not found: {path}",
+                "Continuing with defaults.",
+                "Create it (see willitboot.conf.example) or drop --config."))
+        return ctx.config_findings
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(path.read_text(errors="replace"))
+    except Exception as e:  # configparser.Error, OSError, ...
+        ctx.config_findings.append(Finding(
+            "config", "warn", f"Invalid config file {path}: {e}",
+            "Continuing with defaults; no settings were applied.",
+            "Fix the INI syntax (see willitboot.conf.example)."))
+        return ctx.config_findings
+    known = {n for n, _ in CHECKS}
+    if parser.has_section("checks"):
+        raw = parser.get("checks", "disable", fallback="")
+        for name in (s.strip() for s in raw.split(",")):
+            if not name:
+                continue
+            if name in known:
+                cfg["disable"].add(name)
+            else:
+                ctx.config_findings.append(Finding(
+                    "config", "warn", f"Config disables unknown check '{name}'",
+                    "Valid checks: " + ",".join(sorted(known)),
+                    f"Fix the [checks] disable list in {path}."))
+    if parser.has_section("ignore"):
+        raw = parser.get("ignore", "patterns", fallback="")
+        cfg["ignore"] = [s.strip() for s in raw.split(",") if s.strip()]
+    if parser.has_section("thresholds"):
+        for key, value in parser.items("thresholds"):
+            if key not in DEFAULT_THRESHOLDS:
+                ctx.config_findings.append(Finding(
+                    "config", "warn", f"Unknown threshold '{key}' in config",
+                    "Known: " + ",".join(sorted(DEFAULT_THRESHOLDS)),
+                    f"Remove or fix it in {path}."))
+                continue
+            try:
+                cfg["thresholds"][key] = float(value)
+            except ValueError:
+                ctx.config_findings.append(Finding(
+                    "config", "warn",
+                    f"Threshold {key}='{value}' is not a number; using default "
+                    f"{DEFAULT_THRESHOLDS[key]}", "",
+                    f"Set a plain number in {path}."))
+    if parser.has_section("notify"):
+        # Secrets (telegram token) live ONLY here, never on the CLI.
+        for key, value in parser.items("notify"):
+            if key not in NOTIFY_KEYS:
+                ctx.config_findings.append(Finding(
+                    "config", "warn", f"Unknown [notify] key '{key}' in config",
+                    "Known: " + ",".join(sorted(NOTIFY_KEYS)),
+                    f"Remove or fix it in {path}."))
+                continue
+            cfg["notify"][key] = value.strip()
+        port = cfg["notify"].get("smtp_port")
+        if port:
+            try:
+                int(port)
+            except ValueError:
+                ctx.config_findings.append(Finding(
+                    "config", "warn",
+                    f"[notify] smtp_port='{port}' is not a number; using 25", "",
+                    f"Set a plain port number in {path}."))
+                cfg["notify"].pop("smtp_port", None)
+    if cfg["disable"]:
+        ctx.config_findings.append(Finding(
+            "config", "info",
+            "Checks disabled by config: " + ",".join(sorted(cfg["disable"])), "", ""))
+    return ctx.config_findings
+
+
+NOTIFY_KEYS = {"email", "smtp_host", "smtp_port", "smtp_from",
+               "webhook_url", "telegram_bot_token", "telegram_chat_id"}
+
+
+def unit_enabled(ctx, unit):
+    """True if a systemd unit is enabled at boot (wants symlink or systemctl)."""
+    if not unit.endswith((".service", ".target", ".mount", ".timer", ".socket")):
+        unit += ".service"
+    for target in ("multi-user.target.wants", "graphical.target.wants",
+                   "default.target.wants", "sockets.target.wants",
+                   "timers.target.wants", "local-fs.target.wants",
+                   "network-online.target.wants", "sysinit.target.wants"):
+        if ctx.exists("etc/systemd/system", target, unit):
+            return True
+    if (ctx.is_host or ctx.tools is not None) and ctx.has_tool("systemctl"):
+        rc, stdout, _ = ctx.run(["systemctl", "is-enabled", unit], timeout=5)
+        if stdout.strip() in ("enabled", "static", "enabled-runtime", "alias"):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- security (SELinux/AppArmor)
+def parse_selinux_config(text):
+    mode = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("SELINUX="):
+            mode = line.split("=", 1)[1].strip().lower()
+    return mode
+
+
+def parse_aa_status(text):
+    """Parse aa-status text -> {loaded, enforce, complain} counts or None."""
+    counts = {}
+    for key, pat in (("loaded", r"(\d+) profiles are loaded"),
+                     ("enforce", r"(\d+) profiles are in enforce mode"),
+                     ("complain", r"(\d+) profiles are in complain mode")):
+        m = re.search(pat, text or "")
+        if m:
+            counts[key] = int(m.group(1))
+    return counts or None
+
+
+def check_security(ctx):
+    out = []
+    selinux_cfg = ctx.read("etc/selinux/config")
+    autorelabel = ctx.exists(".autorelabel")
+    enforce_file = ctx.read("sys/fs/selinux/enforce")
+    runtime = None
+    if enforce_file is not None and enforce_file.strip() in ("0", "1"):
+        runtime = "enforcing" if enforce_file.strip() == "1" else "permissive"
+    elif (ctx.is_host or ctx.tools is not None) and ctx.has_tool("getenforce"):
+        rc, stdout, _ = ctx.run(["getenforce"], timeout=5)
+        if stdout.strip().lower() in ("enforcing", "permissive", "disabled"):
+            runtime = stdout.strip().lower()
+    configured = parse_selinux_config(selinux_cfg)
+    if autorelabel:
+        out.append(Finding("security", "warn",
+                           "/.autorelabel present — next boot will relabel the whole filesystem",
+                           "Reboot will take much longer (often 10+ minutes) and may look hung; "
+                           "plan the maintenance window accordingly.",
+                           "Let it finish, or remove /.autorelabel only if labels are known-good: rm /.autorelabel"))
+    if configured or runtime:
+        if configured == "enforcing" and runtime == "permissive":
+            out.append(Finding("security", "warn",
+                               "SELinux configured enforcing but currently permissive",
+                               "After reboot it becomes enforcing — services with wrong labels "
+                               "that work now may be denied at boot.",
+                               "Check denials first: ausearch -m avc -ts recent; fix labels (restorecon) or set SELINUX=permissive"))
+        elif configured == "disabled" and runtime in ("enforcing", "permissive"):
+            out.append(Finding("security", "warn",
+                               f"SELinux configured disabled but currently {runtime}",
+                               "After reboot SELinux turns off; a later re-enable will need a full relabel.",
+                               "Decide deliberately: edit /etc/selinux/config, and touch /.autorelabel before re-enabling"))
+        elif configured == "permissive" or runtime == "permissive":
+            out.append(Finding("security", "info", "SELinux is permissive",
+                               "Denials are logged, not blocked.", ""))
+        elif configured == "disabled" or runtime == "disabled":
+            out.append(Finding("security", "info", "SELinux is disabled", "", ""))
+        else:
+            out.append(Finding("security", "ok", "SELinux enforcing (config and runtime agree)"))
+    # AppArmor
+    apparmor_dir = ctx.p("etc/apparmor.d")
+    has_profiles = apparmor_dir.is_dir() and any(apparmor_dir.iterdir())
+    aa_counts = None
+    if (ctx.is_host or ctx.tools is not None) and ctx.has_tool("aa-status"):
+        rc, stdout, _ = ctx.run(["aa-status"], timeout=10)
+        aa_counts = parse_aa_status(stdout)
+    if has_profiles or aa_counts:
+        unit_present = any(ctx.exists(d, "apparmor.service") for d in
+                           ("lib/systemd/system", "usr/lib/systemd/system",
+                            "etc/systemd/system"))
+        if not unit_enabled(ctx, "apparmor") and not unit_present:
+            out.append(Finding("security", "info",
+                               "AppArmor profiles present but no apparmor.service unit "
+                               "(container/leftover profiles; not checked)", "", ""))
+        elif not unit_enabled(ctx, "apparmor"):
+            out.append(Finding("security", "warn",
+                               "AppArmor profiles exist but apparmor.service is not enabled",
+                               "Profiles will not load at boot; services run unconfined after reboot.",
+                               "systemctl enable apparmor",
+                               fix_cmds=[["systemctl", "enable", "apparmor"]]))
+        elif aa_counts and aa_counts.get("complain", 0) and not aa_counts.get("enforce"):
+            out.append(Finding("security", "warn",
+                               f"All {aa_counts['complain']} AppArmor profiles are in complain mode",
+                               "Nothing is actually confined; if profiles switch to enforce at boot, services may break.",
+                               "Review with aa-status; enforce deliberately: aa-enforce /etc/apparmor.d/<profile>"))
+        else:
+            extra = (f" ({aa_counts.get('enforce', 0)} enforce, "
+                     f"{aa_counts.get('complain', 0)} complain)") if aa_counts else ""
+            out.append(Finding("security", "ok", f"AppArmor enabled{extra}"))
+    if not out:
+        out.append(skip("security", "SELinux/AppArmor",
+                        "No SELinux config and no AppArmor profiles found."))
+    return out
+
+
+# ---------------------------------------------------------------- time sync
+TIME_UNITS = ("chrony", "chronyd", "systemd-timesyncd", "ntp", "ntpd", "openntpd")
+TIME_CONFIGS = ("etc/chrony/chrony.conf", "etc/chrony.conf",
+                "etc/systemd/timesyncd.conf", "etc/ntp.conf", "etc/ntpd.conf")
+
+
+def parse_timedatectl(text):
+    info = {}
+    for line in (text or "").splitlines():
+        if ":" in line:
+            key, _, value = line.partition(":")
+            info[key.strip().lower()] = value.strip()
+    return info
+
+
+def time_config_servers(ctx):
+    servers = []
+    for rel in TIME_CONFIGS:
+        text = ctx.read(rel)
+        if not text:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"(?:server|pool)\s+(\S+)", line)
+            if m:
+                servers.append(m.group(1))
+            m = re.match(r"NTP\s*=\s*(.+)", line)
+            if m:
+                servers.extend(m.group(1).split())
+    return servers
+
+
+def check_time(ctx):
+    out = []
+    enabled = [u for u in TIME_UNITS if unit_enabled(ctx, u)]
+    has_config = any(ctx.exists(rel) for rel in TIME_CONFIGS)
+    if not enabled and not has_config:
+        return [skip("time", "Time synchronization",
+                     "No chrony/timesyncd/ntp unit or config found.")]
+    if has_config and not enabled:
+        unit = "chrony"
+        if ctx.exists("etc/systemd/timesyncd.conf") and not (
+                ctx.exists("etc/chrony/chrony.conf") or ctx.exists("etc/chrony.conf")):
+            unit = "systemd-timesyncd"
+        elif ctx.exists("etc/ntp.conf") and not (
+                ctx.exists("etc/chrony/chrony.conf") or ctx.exists("etc/chrony.conf")
+                or ctx.exists("etc/systemd/timesyncd.conf")):
+            unit = "ntp"
+        if unit == "chrony" and any(
+                ctx.exists(d, "chronyd.service") for d in
+                ("lib/systemd/system", "usr/lib/systemd/system")) and not any(
+                ctx.exists(d, "chrony.service") for d in
+                ("lib/systemd/system", "usr/lib/systemd/system")):
+            unit = "chronyd"
+        out.append(Finding("time", "warn",
+                           "Time-sync config exists but no time service is enabled at boot",
+                           "Clock will drift after reboot; TLS, Kerberos and log correlation break silently.",
+                           f"systemctl enable --now {unit}",
+                           fix_cmds=[["systemctl", "enable", unit]]))
+    elif enabled:
+        out.append(Finding("time", "ok",
+                           "Time service enabled at boot: " + ", ".join(enabled)))
+    servers = time_config_servers(ctx)
+    if has_config and not servers:
+        out.append(Finding("time", "info",
+                           "No explicit NTP servers in time-sync config",
+                           "Distro defaults/pool may still apply; check the effective config.",
+                           "chronyc sources (chrony) or timedatectl show-timesync"))
+    if (ctx.is_host or ctx.tools is not None) and ctx.has_tool("timedatectl"):
+        rc, stdout, _ = ctx.run(["timedatectl", "status"], timeout=5)
+        info = parse_timedatectl(stdout)
+        sync = info.get("system clock synchronized", "").lower()
+        if sync == "no":
+            out.append(Finding("time", "warn", "System clock is NOT synchronized",
+                               "If it stays unsynchronized after reboot, TLS certificates and "
+                               "auth tokens may be rejected.",
+                               "timedatectl status; chronyc tracking / systemctl status systemd-timesyncd"))
+        rtc = info.get("rtc in local tz", "").lower()
+        if rtc == "yes":
+            out.append(Finding("time", "info", "RTC is kept in local time, not UTC",
+                               "Dual-boot clock jumps are likely.", "timedatectl set-local-rtc 0"))
+    return out
+
+
+# ---------------------------------------------------------------- swap
+def parse_proc_swaps(text):
+    swaps = []
+    for line in (text or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            swaps.append({"name": parts[0], "type": parts[1]})
+    return swaps
+
+
+def check_swap(ctx):
+    out = []
+    fstab = parse_fstab(ctx.read("etc/fstab") or "")
+    entries = [e for e in fstab if not e["bad"] and e["fstype"] == "swap"]
+    active = parse_proc_swaps(ctx.read("proc/swaps") or "")
+    active_names = {a["name"] for a in active}
+    zram = (ctx.exists("etc/systemd/zram-generator.conf")
+            or ctx.exists("etc/default/zramswap")
+            or any("zram" in a["name"] for a in active))
+    for e in entries:
+        spec = e["spec"]
+        if spec.startswith(("UUID=", "LABEL=", "PARTUUID=", "PARTLABEL=")):
+            if device_exists(ctx, spec) is False:
+                out.append(Finding("swap", "critical",
+                                   f"Swap partition {spec} does not exist",
+                                   "systemd waits for the swap device at boot; on some setups "
+                                   "this stalls or fails the boot transaction.",
+                                   "Fix the UUID in /etc/fstab (see `blkid`) or remove the swap line"))
+        elif spec.startswith("/") and not spec.startswith("/dev/"):
+            if not ctx.exists(spec.lstrip("/")):
+                out.append(Finding("swap", "warn",
+                                   f"Swap file {spec} in fstab does not exist",
+                                   "Swap will be missing after reboot; memory pressure may OOM services.",
+                                   f"Recreate it: fallocate -l 2G {spec} && chmod 600 {spec} && mkswap {spec}, "
+                                   "or remove the fstab line"))
+        elif spec.startswith("/dev/") and not ctx.exists(spec.lstrip("/")):
+            out.append(Finding("swap", "warn",
+                               f"Swap device {spec} does not exist",
+                               "Swap will be missing after reboot.",
+                               "Fix the device in /etc/fstab or remove the swap line"))
+        # configured but not active (ignore noauto entries)
+        if "noauto" not in e["options"] and active and spec not in active_names \
+                and not spec.startswith(("UUID=", "LABEL=", "PARTUUID=", "PARTLABEL=")):
+            out.append(Finding("swap", "warn",
+                               f"Swap {spec} is in fstab but not active now",
+                               "It failed to activate, or was turned off — the same may happen at boot.",
+                               f"Try: swapon {spec} and check dmesg/journal for errors"))
+    for a in active:
+        if entries and a["name"] not in {e["spec"] for e in entries} and "zram" not in a["name"]:
+            out.append(Finding("swap", "info",
+                               f"Active swap {a['name']} is not in fstab",
+                               "It will not come back after reboot.",
+                               "Add it to /etc/fstab if it should be permanent"))
+    if zram:
+        out.append(Finding("swap", "info", "zram swap configured/active", "", ""))
+    swappiness = (ctx.read("proc/sys/vm/swappiness") or "").strip()
+    if swappiness.isdigit():
+        value = int(swappiness)
+        if value > 100:
+            out.append(Finding("swap", "warn", f"vm.swappiness={value} is out of range (0-100)",
+                               "", "Set vm.swappiness in /etc/sysctl.d/ to a value 0-100"))
+        elif value in (0, 100):
+            out.append(Finding("swap", "info", f"vm.swappiness={value} (extreme setting)",
+                               "0 risks OOM before swapping; 100 swaps aggressively.", ""))
+    if not entries and not active and not zram:
+        out.append(Finding("swap", "info", "No swap configured",
+                           "Fine on many servers; under memory pressure the OOM killer decides instead.",
+                           "Consider a swap file or zram if this host runs close to RAM limits"))
+    elif not any(f.severity in ("warn", "critical") for f in out):
+        out.append(Finding("swap", "ok",
+                           f"Swap OK ({len(entries)} fstab entr{'y' if len(entries) == 1 else 'ies'}, "
+                           f"{len(active)} active)"))
+    return out
+
+
+# ---------------------------------------------------------------- raid / lvm config
+def _norm_uuid(uuid):
+    return uuid.replace("-", "").replace(":", "").lower()
+
+
+def parse_mdadm_conf(text):
+    arrays, devices = [], []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("ARRAY"):
+            m = re.search(r"UUID=([\w:.-]+)", line)
+            name = re.search(r"ARRAY\s+(\S+)", line)
+            arrays.append({"name": name.group(1) if name else "?",
+                           "uuid": _norm_uuid(m.group(1)) if m else None})
+        elif line.startswith("DEVICE"):
+            devices.extend(line.split()[1:])
+    return arrays, devices
+
+
+def parse_mdadm_scan(text):
+    uuids = []
+    for line in (text or "").splitlines():
+        if line.strip().startswith("ARRAY"):
+            m = re.search(r"UUID=([\w:.-]+)", line)
+            if m:
+                uuids.append(_norm_uuid(m.group(1)))
+    return uuids
+
+
+def parse_lvm_filter(text):
+    """Reject patterns from lvm.conf global_filter/filter lines."""
+    rejects = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if re.match(r"(global_)?filter\s*=", line):
+            rejects.extend(re.findall(r'r\|([^|]*)\|', line))
+    return rejects
+
+
+def check_raidconf(ctx):
+    out = []
+    mdadm_text = ctx.read("etc/mdadm.conf")
+    if mdadm_text is None:
+        mdadm_text = ctx.read("etc/mdadm/mdadm.conf")
+    mdstat = ctx.read("proc/mdstat") or ""
+    has_arrays = bool(re.search(r"(?m)^md\d+\s*:", mdstat))
+    lvm_text = ctx.read("etc/lvm/lvm.conf")
+    if mdadm_text is None and lvm_text is None and not has_arrays:
+        return [skip("raidconf", "mdadm/LVM config",
+                     "No mdadm.conf, lvm.conf or md arrays found.")]
+    if has_arrays and mdadm_text is None:
+        out.append(Finding("raidconf", "warn",
+                           "md arrays are running but no mdadm.conf found",
+                           "Arrays may assemble with wrong names/order (or not at all) in the initramfs.",
+                           "mdadm --detail --scan > /etc/mdadm.conf, then update-initramfs -u"))
+    if mdadm_text is not None:
+        arrays, devices = parse_mdadm_conf(mdadm_text)
+        if arrays and (ctx.is_host or ctx.tools is not None) and ctx.has_tool("mdadm"):
+            rc, stdout, _ = ctx.run(["mdadm", "--detail", "--scan"], timeout=15)
+            live = set(parse_mdadm_scan(stdout))
+            if live:
+                for a in arrays:
+                    if a["uuid"] and a["uuid"] not in live:
+                        out.append(Finding("raidconf", "warn",
+                                           f"mdadm.conf ARRAY {a['name']} UUID not found on this system",
+                                           "Stale entry: initramfs will wait for an array that does not exist.",
+                                           "Regenerate: mdadm --detail --scan > /etc/mdadm.conf, then update-initramfs -u"))
+                conf_uuids = {a["uuid"] for a in arrays if a["uuid"]}
+                for uuid in sorted(live - conf_uuids):
+                    out.append(Finding("raidconf", "info",
+                                       "Live md array is not listed in mdadm.conf",
+                                       "It may assemble under a different name after reboot.",
+                                       "mdadm --detail --scan >> /etc/mdadm.conf (review first), then update-initramfs -u"))
+        if arrays and not any(f.severity in ("warn", "critical") for f in out):
+            out.append(Finding("raidconf", "ok",
+                               f"mdadm.conf lists {len(arrays)} array(s)"))
+    if lvm_text is not None:
+        for pattern in parse_lvm_filter(lvm_text):
+            # Rejecting broad device classes can hide the root PV at boot.
+            if re.search(r"/dev/(sd|nvme|vd|xvd|mapper|disk)", pattern) and ".*" in pattern:
+                out.append(Finding("raidconf", "warn",
+                                   f"lvm.conf filter rejects devices matching '{pattern}'",
+                                   "If the root PV matches, LVM will not find it in the initramfs and boot fails.",
+                                   "Review global_filter in /etc/lvm/lvm.conf; test with: pvs --config 'devices{filter=[...]}'"))
+    if not out:
+        out.append(Finding("raidconf", "ok", "mdadm/LVM config basics OK"))
+    return out
+
+
+# ---------------------------------------------------------------- boot dependencies
+def parse_unit_file(text):
+    """INI-ish systemd unit -> {section: {key: [values]}} (keys lowercased)."""
+    sections, current = {}, None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        m = re.match(r"\[([^\]]+)\]", line)
+        if m:
+            current = m.group(1)
+            sections.setdefault(current, {})
+            continue
+        if current and "=" in line:
+            key, _, value = line.partition("=")
+            sections[current].setdefault(key.strip().lower(), []).append(value.strip())
+    return sections
+
+
+def check_bootdeps(ctx):
+    out = []
+    unit_dir = ctx.p("etc/systemd/system")
+    units = sorted(unit_dir.glob("*.mount")) + sorted(unit_dir.glob("*.service")) \
+        if unit_dir.is_dir() else []
+    default_link = unit_dir / "default.target"
+    default_target = None
+    if default_link.is_symlink():
+        default_target = Path(os.readlink(default_link)).name
+    if not units and not default_target:
+        return [skip("bootdeps", "Boot dependencies",
+                     "No local systemd units found.")]
+    for unit in units:
+        if unit.suffix != ".mount":
+            continue
+        parsed = parse_unit_file(unit.read_text(errors="replace"))
+        what = (parsed.get("Mount", {}).get("what") or [""])[0]
+        where = (parsed.get("Mount", {}).get("where") or [""])[0]
+        if not what:
+            continue
+        exists = device_exists(ctx, what)
+        if exists is None and what.startswith("/"):
+            exists = ctx.exists(what.lstrip("/"))
+        if exists is False:
+            sev = "critical" if where in ("/", "/boot", "/boot/efi", "/var", "/usr") else "warn"
+            out.append(Finding("bootdeps", sev,
+                               f"{unit.name}: mount device {what} does not exist",
+                               f"Mounting {where or '?'} will fail at boot"
+                               + (" and may drop to emergency mode." if sev == "critical" else "."),
+                               f"Fix What= in /etc/systemd/system/{unit.name} (see `blkid`) or disable the unit"))
+    wants_online = []
+    for unit in units:
+        if unit.suffix != ".service":
+            continue
+        parsed = parse_unit_file(unit.read_text(errors="replace"))
+        deps = []
+        for key in ("wants", "requires", "after"):
+            deps.extend(parsed.get("Unit", {}).get(key, []))
+        if any("network-online.target" in d for d in deps):
+            wants_online.append(unit.name)
+    if wants_online:
+        wait_units = ("systemd-networkd-wait-online", "NetworkManager-wait-online")
+        satisfied = (unit_enabled(ctx, "network-online.target")
+                     or any(unit_enabled(ctx, u) for u in wait_units)
+                     or ctx.exists("etc/systemd/system/network-online.target.wants"))
+        if not satisfied:
+            out.append(Finding("bootdeps", "warn",
+                               f"{', '.join(wants_online[:3])} wait(s) for network-online.target, "
+                               "but no wait-online service is enabled",
+                               "network-online.target may be reached before the network is actually up; "
+                               "these services can fail at boot.",
+                               "systemctl enable systemd-networkd-wait-online (or NetworkManager-wait-online)"))
+    if default_target == "graphical.target":
+        out.append(Finding("bootdeps", "info",
+                           "Default target is graphical.target",
+                           "Normal on desktops; on a headless server it pulls in display-manager "
+                           "dependencies that can delay/fail boot.",
+                           "systemctl set-default multi-user.target (servers)"))
+    elif default_target and default_target not in ("multi-user.target", "default.target"):
+        out.append(Finding("bootdeps", "warn",
+                           f"Default target symlink points to {default_target}",
+                           "System may boot to rescue/emergency instead of normal services.",
+                           "systemctl set-default multi-user.target"))
+    if not any(f.severity in ("warn", "critical") for f in out):
+        out.append(Finding("bootdeps", "ok", "Boot dependency basics OK"))
+    return out
+
+
 CHECKS = [
     ("fstab", check_fstab),
     ("crypttab", check_crypttab),
@@ -1461,19 +2070,36 @@ CHECKS = [
     ("network", check_network),
     ("certs", check_certs),
     ("dkms", check_dkms),
+    ("security", check_security),
+    ("time", check_time),
+    ("swap", check_swap),
+    ("raidconf", check_raidconf),
+    ("bootdeps", check_bootdeps),
     ("packages", check_packages),
 ]
 
 
 def run_checks(ctx, only=None):
-    findings = []
+    findings = list(load_config(ctx))
+    disabled = ctx.config["disable"]
     for name, fn in CHECKS:
         if only and name not in only:
+            continue
+        if name in disabled:
             continue
         try:
             findings.extend(fn(ctx))
         except Exception as e:  # a checker bug must never crash the tool
             findings.append(Finding(name, "skip", f"{name} check failed internally", str(e)))
+    patterns = [p.lower() for p in ctx.config["ignore"]]
+    if patterns:
+        for f in findings:
+            if f.severity in ("warn", "critical") and any(
+                    p in (f.title + " " + f.detail).lower() for p in patterns):
+                f.severity = "info"
+                f.detail = (f.detail + " [ignored via config]").strip()
+                f.fix = ""
+                f.fix_cmds = []
     return findings
 
 
@@ -1483,6 +2109,319 @@ def verdict(findings):
     if any(f.severity == "warn" for f in findings):
         return "RISKY", 1
     return "SAFE TO REBOOT", 0
+
+
+# ---------------------------------------------------------------- --fix
+def collect_fixes(findings):
+    """Deduped [(finding, argv)] for warn/critical findings with fix_cmds."""
+    seen, out = set(), []
+    for f in findings:
+        if f.severity not in ("warn", "critical"):
+            continue
+        for argv in f.fix_cmds:
+            key = tuple(argv)
+            if key not in seen:
+                seen.add(key)
+                out.append((f, list(argv)))
+    return out
+
+
+def describe_fix(argv):
+    if argv[0] == "append-hosts":
+        return f"append '127.0.1.1 {argv[1]}' to /etc/hosts"
+    return " ".join(argv)
+
+
+def apply_fix(ctx, argv):
+    """Execute one safe fix. Returns (ok, message)."""
+    try:
+        if argv[0] == "append-hosts":
+            hostname = argv[1]
+            hosts = ctx.p("etc/hosts")
+            text = hosts.read_text(errors="replace") if hosts.exists() else ""
+            if hostname in text:
+                return True, "already in /etc/hosts"
+            if text and not text.endswith("\n"):
+                text += "\n"
+            hosts.parent.mkdir(parents=True, exist_ok=True)
+            hosts.write_text(text + f"127.0.1.1 {hostname}\n")
+            return True, f"added 127.0.1.1 {hostname} to /etc/hosts"
+        if argv[0] == "chmod":
+            os.chmod(argv[2], int(argv[1], 8))
+            return True, f"chmod {argv[1]} {argv[2]}"
+        rc, stdout, stderr = ctx.run(argv, timeout=30)
+        msg = (stdout + stderr).strip()
+        return rc == 0, msg or (f"exit {rc}" if rc else "done")
+    except OSError as e:
+        return False, str(e)
+
+
+def run_fixes(ctx, findings, yes=False, input_fn=None, out=None):
+    """Dry-run list, then per-fix confirmation. Returns result dicts."""
+    out = out or print
+    input_fn = input_fn or input
+    fixes = collect_fixes(findings)
+    results = []
+    if not fixes:
+        out("No safe auto-fixes available for the current findings.")
+        return results
+    out(f"Safe auto-fixes available ({len(fixes)}) — dry-run list:")
+    for i, (f, argv) in enumerate(fixes, 1):
+        out(f"  {i}. [{f.check}] {describe_fix(argv)}")
+    euid = ctx.euid if ctx.euid is not None else (
+        os.geteuid() if hasattr(os, "geteuid") else 0)
+    if ctx.is_host and euid != 0:
+        out("Warning: not running as root — fixes will likely fail. "
+            "Re-run with sudo.")
+    for i, (f, argv) in enumerate(fixes, 1):
+        if not yes:
+            try:
+                answer = input_fn(
+                    f"Apply fix {i}/{len(fixes)}: {describe_fix(argv)}? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                out(f"  {i}. skipped")
+                results.append({"check": f.check, "fix": describe_fix(argv),
+                                "applied": False, "ok": None, "detail": "skipped"})
+                continue
+        ok, msg = apply_fix(ctx, argv)
+        out(f"  {i}. {'✓' if ok else '✗'} {describe_fix(argv)} — {msg}")
+        results.append({"check": f.check, "fix": describe_fix(argv),
+                        "applied": True, "ok": ok, "detail": msg})
+    return results
+
+
+# ---------------------------------------------------------------- timer
+TIMER_SERVICE = """[Unit]
+Description=willitboot pre-reboot safety check
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/willitboot --quiet --json --notify
+StandardOutput=append:/var/log/willitboot.json
+SuccessExitStatus=1 2
+"""
+
+TIMER_UNIT = """[Unit]
+Description=Daily willitboot check
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install_timer(ctx):
+    """Write service+timer under root; enable on host. (ok, messages)"""
+    msgs = []
+    unit_dir = ctx.p("etc/systemd/system")
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        (unit_dir / "willitboot.service").write_text(TIMER_SERVICE)
+        (unit_dir / "willitboot.timer").write_text(TIMER_UNIT)
+    except OSError as e:
+        return False, [f"Could not write timer units: {e}"]
+    msgs.append("Wrote /etc/systemd/system/willitboot.service and "
+                "willitboot.timer (daily, randomized delay, JSON log at "
+                "/var/log/willitboot.json).")
+    if not ctx.is_host:
+        msgs.append("Fixture root (--root): skipped systemctl enable.")
+        return True, msgs
+    ok = True
+    for argv in (["systemctl", "daemon-reload"],
+                 ["systemctl", "enable", "--now", "willitboot.timer"]):
+        rc, stdout, stderr = ctx.run(argv, timeout=30)
+        if rc != 0:
+            ok = False
+            msgs.append(f"{' '.join(argv)} failed: {(stdout + stderr).strip()}")
+    if ok:
+        msgs.append("Timer enabled: systemctl list-timers willitboot.timer")
+    return ok, msgs
+
+
+def uninstall_timer(ctx):
+    msgs = []
+    if ctx.is_host:
+        rc, stdout, stderr = ctx.run(
+            ["systemctl", "disable", "--now", "willitboot.timer"], timeout=30)
+        if rc != 0:
+            msgs.append("systemctl disable failed: "
+                        + (stdout + stderr).strip())
+    removed = []
+    for name in ("willitboot.service", "willitboot.timer"):
+        p = ctx.p("etc/systemd/system", name)
+        try:
+            if p.exists() or p.is_symlink():
+                p.unlink()
+                removed.append(name)
+        except OSError as e:
+            msgs.append(f"Could not remove {name}: {e}")
+    if ctx.is_host:
+        ctx.run(["systemctl", "daemon-reload"], timeout=30)
+    msgs.append("Removed: " + (", ".join(removed) if removed
+                                else "nothing (timer was not installed)"))
+    return True, msgs
+
+
+# ---------------------------------------------------------------- notify
+def notify_summary(ctx, findings, verdict_str, code):
+    hostname = (ctx.read("etc/hostname") or "").strip() or platform.node()
+    problems = [{"check": f.check, "severity": f.severity, "title": f.title,
+                 "detail": f.detail, "fix": f.fix}
+                for f in findings if f.severity in ("warn", "critical")]
+    lines = [f"willitboot: {verdict_str} on {hostname} "
+             f"({sum(1 for p in problems if p['severity'] == 'critical')} critical, "
+             f"{sum(1 for p in problems if p['severity'] == 'warn')} warning(s))"]
+    for p in problems:
+        lines.append(f"- [{p['check']}] {p['title']}")
+        if p["fix"]:
+            lines.append(f"  Fix: {p['fix']}")
+    return {"tool": "willitboot", "version": __version__, "hostname": hostname,
+            "verdict": verdict_str, "exit_code": code, "problems": problems,
+            "text": "\n".join(lines)}
+
+
+def _post_json(url, payload, timeout=10):
+    import urllib.request
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status
+
+
+def send_notifications(ctx, findings, verdict_str, code):
+    """Send summary to configured channels. Only for RISKY/DO NOT REBOOT.
+
+    Channels come from [notify] config only. Returns result dicts;
+    failures are reported, never raised.
+    """
+    load_config(ctx)
+    cfg = ctx.config["notify"]
+    results = []
+    if code == 0:
+        return results
+    payload = notify_summary(ctx, findings, verdict_str, code)
+    senders = ctx.senders or {}
+
+    def attempt(channel, fn):
+        try:
+            if channel in senders:
+                senders[channel](payload)
+            else:
+                fn()
+            results.append({"channel": channel, "ok": True, "detail": "sent"})
+        except Exception as e:  # network/SMTP errors must not crash the tool
+            detail = str(e)
+            token = cfg.get("telegram_bot_token")
+            if token:
+                detail = detail.replace(token, "***")
+            results.append({"channel": channel, "ok": False, "detail": detail})
+
+    if cfg.get("email"):
+        def send_email():
+            import smtplib
+            from email.message import EmailMessage
+            msg = EmailMessage()
+            msg["From"] = cfg.get("smtp_from") or "willitboot@localhost"
+            msg["To"] = cfg["email"]
+            msg["Subject"] = (f"[willitboot] {verdict_str} on "
+                              f"{payload['hostname']}")
+            msg.set_content(payload["text"])
+            with smtplib.SMTP(cfg.get("smtp_host") or "localhost",
+                              int(cfg.get("smtp_port") or 25),
+                              timeout=10) as smtp:
+                smtp.send_message(msg)
+        attempt("email", send_email)
+    if cfg.get("webhook_url"):
+        attempt("webhook", lambda: _post_json(
+            cfg["webhook_url"],
+            {k: payload[k] for k in
+             ("tool", "version", "hostname", "verdict", "exit_code", "problems")}))
+    if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
+        attempt("telegram", lambda: _post_json(
+            f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage",
+            {"chat_id": cfg["telegram_chat_id"], "text": payload["text"]}))
+    return results
+
+
+# ---------------------------------------------------------------- history
+HISTORY_CAP = 90
+
+
+def history_path(ctx):
+    return ctx.p("var/lib/willitboot/history.jsonl")
+
+
+def _problem_keys(findings):
+    return {(f.check, f.title) for f in findings
+            if f.severity in ("warn", "critical")}
+
+
+def record_history(ctx, findings, verdict_str, code):
+    """Append run to history.jsonl (cap 90). Returns diff dict or None
+    if the history file is not writable (silent by design)."""
+    path = history_path(ctx)
+    previous = None
+    entries = []
+    try:
+        if path.is_file():
+            for line in path.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+            if entries:
+                previous = entries[-1]
+    except OSError:
+        pass
+    entry = {
+        "ts": ctx.utcnow().isoformat(),
+        "version": __version__, "verdict": verdict_str, "exit_code": code,
+        "problems": [{"check": f.check, "severity": f.severity, "title": f.title}
+                     for f in findings if f.severity in ("warn", "critical")],
+    }
+    entries.append(entry)
+    entries = entries[-HISTORY_CAP:]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    except OSError:
+        return None
+    current = _problem_keys(findings)
+    if previous is None:
+        return {"previous": None,
+                "new": sorted(f"{c}: {t}" for c, t in current),
+                "resolved": []}
+    prev_keys = {(p.get("check", ""), p.get("title", ""))
+                 for p in previous.get("problems", [])}
+    return {"previous": previous.get("ts"),
+            "new": sorted(f"{c}: {t}" for c, t in current - prev_keys),
+            "resolved": sorted(f"{c}: {t}" for c, t in prev_keys - current)}
+
+
+def render_history_diff(diff):
+    if diff is None:
+        return "History: could not write history file (not writable)."
+    if diff["previous"] is None:
+        return "History: first recorded run (no previous run to diff)."
+    lines = [f"History diff vs {diff['previous']}:"]
+    if not diff["new"] and not diff["resolved"]:
+        lines.append("  no change in problems")
+    for item in diff["new"]:
+        lines.append(f"  + new: {item}")
+    for item in diff["resolved"]:
+        lines.append(f"  - resolved: {item}")
+    return "\n".join(lines)
 
 
 ICONS = {"ok": "✓", "info": "ℹ", "skip": "–", "warn": "⚠", "critical": "✗"}
@@ -1529,8 +2468,27 @@ def main(argv=None):
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     ap.add_argument("--root", default="/", metavar="PATH",
                     help="check a mounted rootfs instead of / (for rescue/testing)")
+    ap.add_argument("--config", metavar="PATH",
+                    help="config file (default: <root>/etc/willitboot.conf)")
     ap.add_argument("--only", metavar="CHECKS",
                     help="comma-separated checks: " + ",".join(n for n, _ in CHECKS))
+    ap.add_argument("--fix", action="store_true",
+                    help="offer SAFE auto-fixes (enable ssh/time/apparmor, "
+                         "hostname in /etc/hosts, .ssh permissions) with "
+                         "per-fix confirmation; never touches fstab/grub/kernel")
+    ap.add_argument("--yes", action="store_true",
+                    help="with --fix: apply all safe fixes without prompting")
+    ap.add_argument("--install-timer", action="store_true",
+                    help="install daily systemd timer (JSON log + notify)")
+    ap.add_argument("--uninstall-timer", action="store_true",
+                    help="remove the daily systemd timer")
+    ap.add_argument("--notify", action="store_true",
+                    help="if RISKY/DO NOT REBOOT, notify via [notify] config "
+                         "(email/webhook/telegram)")
+    ap.add_argument("--history", action="store_true",
+                    help="record run in history and print diff vs previous run")
+    ap.add_argument("--no-history", action="store_true",
+                    help="do not record this run in history")
     ap.add_argument("--version", action="version", version=f"willitboot {__version__}")
     args = ap.parse_args(argv)
 
@@ -1540,19 +2498,65 @@ def main(argv=None):
         if unknown:
             ap.error(f"unknown check(s): {','.join(sorted(unknown))} "
                      f"(valid: {','.join(n for n, _ in CHECKS)})")
-    ctx = Context(root=Path(args.root))
+    ctx = Context(root=Path(args.root), config_path=args.config)
+
+    if args.install_timer or args.uninstall_timer:
+        ok, msgs = (install_timer(ctx) if args.install_timer
+                    else uninstall_timer(ctx))
+        for m in msgs:
+            print(m)
+        return 0 if ok else 1
+
     findings = run_checks(ctx, only=only)
     v, code = verdict(findings)
+    extra = {}
+
+    if args.fix:
+        if not args.json:
+            color = sys.stdout.isatty() and not args.no_color
+            print(render(findings, quiet=args.quiet, color=color))
+            print("")
+        if args.json:
+            # Keep stdout pure JSON: fix chatter/prompts go to stderr.
+            def stderr_input(prompt=""):
+                print(prompt, end="", file=sys.stderr, flush=True)
+                return sys.stdin.readline().rstrip("\n")
+            extra["fixes"] = run_fixes(
+                ctx, findings, yes=args.yes, input_fn=stderr_input,
+                out=lambda s: print(s, file=sys.stderr))
+        else:
+            extra["fixes"] = run_fixes(ctx, findings, yes=args.yes)
+        if any(r["applied"] and r["ok"] for r in extra["fixes"]):
+            if not args.json:
+                print("\nRe-running checks after fixes:")
+            findings = run_checks(ctx, only=only)
+            v, code = verdict(findings)
+
+    if args.notify:
+        extra["notifications"] = send_notifications(ctx, findings, v, code)
+
+    diff = None
+    if not args.no_history:
+        diff = record_history(ctx, findings, v, code)
+    if args.history:
+        extra["history"] = diff
 
     if args.json:
-        print(json.dumps({
+        payload = {
             "tool": "willitboot", "version": __version__, "root": args.root,
             "verdict": v, "exit_code": code,
             "findings": [asdict(f) for f in findings],
-        }, indent=2))
+        }
+        payload.update(extra)
+        print(json.dumps(payload, indent=2))
     else:
         color = sys.stdout.isatty() and not args.no_color
         print(render(findings, quiet=args.quiet, color=color))
+        for r in extra.get("notifications", []):
+            print(f"Notify {r['channel']}: "
+                  f"{'sent' if r['ok'] else 'FAILED — ' + r['detail']}")
+        if args.history:
+            print(render_history_diff(diff))
     return code
 
 

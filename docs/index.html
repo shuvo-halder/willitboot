@@ -19,7 +19,7 @@
 <body>
 <h1>willitboot</h1>
 <p class="pitch">Will your server actually come back after reboot?</p>
-<p>willitboot is a read-only pre-reboot safety checker for Ubuntu, Debian
+<p>willitboot is a read-only-by-default pre-reboot safety checker for Ubuntu, Debian
 and Kali. It checks fstab/crypttab UUIDs, kernel+initrd+grub, EFI and
 systemd-boot entries, UKI contents, disk/inode space, LVM/ZFS/mdadm
 health, DKMS modules, systemd units, daemon config validity, SSH
@@ -65,6 +65,8 @@ openSUSE/SLES, the rest work the same.</p>
 </ul>
 
 <p class="muted">MIT licensed. Python 3 standard library only, no
-dependencies, never modifies your system.</p>
+dependencies. Checks never modify your system; opt-in
+<code>--fix</code> applies only safe fixes with confirmation, plus a
+daily timer, notifications and run-history diffs.</p>
 </body>
 </html>

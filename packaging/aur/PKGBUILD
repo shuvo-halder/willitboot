@@ -1,0 +1,40 @@
+# Maintainer: Shuvo Halder <shuvo.halder1331@gmail.com>
+#
+# Publishing to the AUR (owner action — needs an AUR account):
+#   1. Create an account at https://aur.archlinux.org and add your SSH
+#      public key under "My Account".
+#   2. git clone ssh://aur@aur.archlinux.org/willitboot.git
+#      (cloning a non-existent package creates it on first push)
+#   3. Copy PKGBUILD and .SRCINFO from this directory into that clone.
+#   4. Run `updpkgsums` (pacman-contrib) to replace the SKIP checksum
+#      with the real sha256 of the release tarball, then regenerate
+#      .SRCINFO:  makepkg --printsrcinfo > .SRCINFO
+#   5. Test with `makepkg -si`, then commit and push.
+# On every release: bump pkgver, reset pkgrel=1, updpkgsums,
+# regenerate .SRCINFO, push.
+
+pkgname=willitboot
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Pre-reboot safety checker - will your server come back after reboot?"
+arch=('any')
+url="https://github.com/shuvo-halder/willitboot"
+license=('MIT')
+depends=('python>=3.8')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/shuvo-halder/willitboot/archive/refs/tags/v$pkgver.tar.gz")
+# Placeholder: run `updpkgsums` before publishing (see header note).
+sha256sums=('SKIP')
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 willitboot.py "$pkgdir/usr/bin/willitboot"
+    install -Dm644 man/willitboot.1 "$pkgdir/usr/share/man/man1/willitboot.1"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 packaging/willitboot.conf.example \
+        "$pkgdir/usr/share/doc/$pkgname/willitboot.conf.example"
+    install -Dm644 completions/willitboot.bash \
+        "$pkgdir/usr/share/bash-completion/completions/willitboot"
+    install -Dm644 completions/_willitboot \
+        "$pkgdir/usr/share/zsh/site-functions/_willitboot"
+}

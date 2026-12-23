@@ -1,3 +1,43 @@
+willitboot (0.6.0) unstable; urgency=medium
+
+  * --fix mode: SAFE auto-fixes only (systemctl enable ssh/sshd,
+    chrony/timesyncd, apparmor; hostname into /etc/hosts; .ssh and
+    authorized_keys permissions), dry-run list first, per-fix y/N
+    confirmation (--yes to skip), checks re-run afterwards. Never
+    touches fstab/grub/kernel/disk. New ssh check for group/world-
+    writable .ssh/authorized_keys (StrictModes lockout).
+  * --install-timer / --uninstall-timer: daily systemd timer with
+    randomized delay, JSON log at /var/log/willitboot.json.
+  * --notify: email (SMTP), webhook and Telegram notifications when
+    RISKY/DO NOT REBOOT, configured via [notify] in willitboot.conf
+    (secrets never on the CLI). Failures warn, never crash.
+  * Run history: /var/lib/willitboot/history.jsonl (capped at 90),
+    --history prints new/resolved diff vs previous run,
+    --no-history disables recording.
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 20:21:00 +0600
+
+willitboot (0.5.0) unstable; urgency=medium
+
+  * Config file /etc/willitboot.conf (or --config PATH, --root aware):
+    [checks] disable, [ignore] patterns (downgrade known false
+    positives to info), [thresholds] for disk/boot/inode/cert/ESP.
+    Invalid config warns and falls back to defaults. Example shipped
+    as documentation (willitboot.conf.example), never overwrites.
+  * New security check: SELinux config vs runtime mode, /.autorelabel
+    relabel warning; AppArmor service enablement and profile modes.
+  * New time check: chrony/timesyncd/ntp enabled at boot, configured
+    servers, timedatectl synchronization state.
+  * New swap check: fstab swap UUID/file existence, active vs
+    configured mismatch, zram, vm.swappiness extremes.
+  * New raidconf check: mdadm.conf ARRAY UUIDs vs live arrays,
+    arrays without mdadm.conf, LVM global_filter reject heuristics.
+  * New bootdeps check: systemd .mount What= device existence,
+    network-online.target without a wait-online service, default
+    target sanity.
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 20:15:00 +0600
+
 willitboot (0.4.0) unstable; urgency=medium
 
   * storage check: ZFS space — pool capacity (warn >=90%, critical

@@ -2,7 +2,7 @@
 # Build a .deb without debhelper: stage files, write DEBIAN/control, dpkg-deb build.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=0.4.0
+VERSION=0.6.0
 ARCH=all
 # Stage in /tmp: some filesystems force setgid dirs, which dpkg-deb rejects.
 STAGE="$(mktemp -d)/willitboot_${VERSION}_${ARCH}"
@@ -27,9 +27,10 @@ Description: Pre-reboot safety checker for Ubuntu/Debian/Kali
  BootOrder/Secure Boot, systemd-boot entries, UKI contents, ESP space,
  disk/inode space, LVM thin-pool/ZFS pool+snapshot space/mdadm
  health, DKMS modules, systemd units, sshd/nginx/apache/bind/postfix config validity,
- SSH lockout risk, network config, TLS cert expiry and dpkg
- state, then prints a plain-language verdict (SAFE / RISKY /
- DO NOT REBOOT) with a fix hint for every problem. Read-only.
+ SSH lockout risk, network config, TLS cert expiry, SELinux/AppArmor, time sync,
+ swap, mdadm/LVM config, boot dependencies and dpkg state, then prints a plain-language verdict (SAFE / RISKY /
+ DO NOT REBOOT) with a fix hint for every problem. Read-only by
+ default; opt-in --fix, daily timer, notifications, run history.
 CTRL
 find "$STAGE" -type d -exec chmod 0755 {} +
 dpkg-deb --build --root-owner-group "$STAGE" "dist/willitboot_${VERSION}_${ARCH}.deb"

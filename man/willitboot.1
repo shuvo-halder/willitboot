@@ -1,10 +1,13 @@
-.TH WILLITBOOT 1 "December 2026" "willitboot 0.4.0" "User Commands"
+.TH WILLITBOOT 1 "December 2026" "willitboot 0.6.0" "User Commands"
 .SH NAME
 willitboot \- pre-reboot safety checker for Ubuntu/Debian/Kali
 .SH SYNOPSIS
 .B willitboot
 [\fB\-\-json\fR] [\fB\-\-quiet\fR] [\fB\-\-no-color\fR]
-[\fB\-\-root\fR \fIPATH\fR] [\fB\-\-only\fR \fICHECKS\fR]
+[\fB\-\-root\fR \fIPATH\fR] [\fB\-\-config\fR \fIPATH\fR]
+[\fB\-\-only\fR \fICHECKS\fR] [\fB\-\-fix\fR [\fB\-\-yes\fR]]
+[\fB\-\-install-timer\fR] [\fB\-\-uninstall-timer\fR]
+[\fB\-\-notify\fR] [\fB\-\-history\fR] [\fB\-\-no-history\fR]
 .SH DESCRIPTION
 .B willitboot
 answers one question before you reboot a server: will it come back up?
@@ -13,10 +16,12 @@ EFI BootOrder/Secure Boot, systemd-boot loader entries, UKI
 (Unified Kernel Image) contents and ESP free space, disk and inode space, LVM (incl. thin-pool usage)/ZFS (incl.
 pool capacity, fragmentation and snapshot space)/mdadm health, DKMS modules for the running/pending kernel, systemd units, sshd/nginx/apache/bind/postfix config
 validity, SSH lockout risk, network config (incl. netplan structure),
-TLS certificate expiry and dpkg state, then prints a plain-language verdict (SAFE TO REBOOT / RISKY /
+TLS certificate expiry, SELinux/AppArmor, time synchronization, swap, mdadm/LVM configuration, boot dependencies and dpkg state, then prints a plain-language verdict (SAFE TO REBOOT / RISKY /
 DO NOT REBOOT) with a concrete fix hint for every problem.
 .PP
-willitboot is strictly read-only: it never modifies the system.
+Checks are read-only and never modify the system. The only writes are
+explicit opt-ins (\fB\-\-fix\fR, \fB\-\-install-timer\fR) plus a
+run-history file (\fB\-\-no-history\fR disables it).
 .SH OPTIONS
 .TP
 .B \-\-json
@@ -31,8 +36,54 @@ Disable ANSI colors.
 .B \-\-root \fIPATH\fR
 Check a mounted root filesystem instead of / (rescue system, testing).
 .TP
+.B \-\-config \fIPATH\fR
+Config file (default: <root>/etc/willitboot.conf). INI format:
+[checks] disable = comma list; [ignore] patterns = comma substrings
+downgrading matching findings to info; [thresholds] disk_warn,
+disk_critical, boot_warn_mb, boot_critical_mb, inode_warn,
+inode_critical, cert_warn_days, cert_critical_days, esp_warn_mb,
+esp_critical_mb; [notify] email, smtp_host, smtp_port, smtp_from,
+webhook_url, telegram_bot_token, telegram_chat_id. Invalid config
+warns and defaults are used. See
+willitboot.conf.example in the documentation directory.
+.TP
 .B \-\-only \fICHECKS\fR
-Comma-separated subset: fstab,crypttab,boot,efi,disk,storage,systemd,services,ssh,network,certs,dkms,packages.
+Comma-separated subset: fstab,crypttab,boot,efi,disk,storage,systemd,services,ssh,network,certs,dkms,security,time,swap,raidconf,bootdeps,packages.
+.TP
+.B \-\-fix
+Offer SAFE auto-fixes only: systemctl enable ssh/sshd, chrony/timesyncd
+or apparmor when not enabled at boot; append the hostname to
+/etc/hosts; chmod .ssh (700) and authorized_keys (600) when
+group/world-writable. A dry-run list is printed first and each fix
+asks for confirmation. Never touches fstab, grub, kernels or disks.
+Checks re-run after fixes are applied.
+.TP
+.B \-\-yes
+With \fB\-\-fix\fR, apply all safe fixes without prompting.
+.TP
+.B \-\-install-timer
+Install a daily systemd timer (randomized delay) running
+willitboot \-\-quiet \-\-json \-\-notify, appending to
+/var/log/willitboot.json. In \fB\-\-root\fR mode units are written
+under the root and systemctl is skipped.
+.TP
+.B \-\-uninstall-timer
+Remove the daily systemd timer and service.
+.TP
+.B \-\-notify
+When the verdict is RISKY or DO NOT REBOOT, send a summary via the
+[notify] config section: email (SMTP), webhook_url (JSON POST) and/or
+Telegram (telegram_bot_token + telegram_chat_id). Secrets come from
+the config file only, never the command line. Notification failures
+are reported and never change the exit code.
+.TP
+.B \-\-history
+Record this run and print new/resolved problems vs the previous run.
+History lives in /var/lib/willitboot/history.jsonl (capped at 90 runs)
+and is recorded by default when writable.
+.TP
+.B \-\-no-history
+Do not record this run in history.
 .TP
 .B \-\-version
 Print version and exit.
@@ -56,6 +107,12 @@ Gate a scripted reboot:
 .TP
 Check a disk mounted from a rescue system:
 .B willitboot \-\-root /mnt
+.TP
+Apply safe fixes interactively:
+.B sudo willitboot \-\-fix
+.TP
+Daily check with notifications:
+.B sudo willitboot \-\-install-timer
 .SH AUTHOR
 Shuvo Halder.
 .SH LICENSE

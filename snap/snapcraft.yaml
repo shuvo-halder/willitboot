@@ -1,0 +1,57 @@
+name: willitboot
+base: core24
+version: '0.6.0'
+summary: Pre-reboot safety checker - will your server come back after reboot?
+description: |
+  willitboot is a read-only-by-default pre-reboot safety checker.
+  Before you reboot a server it checks the things that actually stop
+  machines from coming back: stale fstab/crypttab UUIDs, a kernel
+  without an initrd, a full /boot, broken daemon configs, SSH not
+  enabled at boot (the classic VPS lockout), empty EFI BootOrder,
+  degraded or nearly-full LVM/ZFS/mdadm storage, DKMS modules not
+  built for the pending kernel, expired TLS certificates, and more.
+  It prints a plain-language verdict (SAFE TO REBOOT / RISKY /
+  DO NOT REBOOT) with a concrete fix hint for every problem, and
+  matching exit codes for scripts and cron.
+
+  Single Python 3 file, standard library only. Checks never modify
+  the system; opt-in --fix applies only safe fixes with confirmation.
+
+# Classic confinement is required: willitboot inspects host boot state
+# (/etc/fstab, /boot, efivars, systemd units, other users' SSH keys),
+# which strict confinement cannot see even with plugs. Publishing a
+# classic snap to the Snap Store needs a manual review/approval by
+# the store team (owner action: Snap Store account + classic request).
+confinement: classic
+grade: stable
+
+license: MIT
+website: https://github.com/shuvo-halder/willitboot
+source-code: https://github.com/shuvo-halder/willitboot
+issues: https://github.com/shuvo-halder/willitboot/issues
+
+apps:
+  willitboot:
+    command: bin/willitboot
+
+parts:
+  willitboot:
+    plugin: dump
+    source: .
+    stage-packages:
+      - python3
+    override-build: |
+      craftctl default
+      mkdir -p "$CRAFT_PART_INSTALL/bin"
+      install -m 0755 willitboot.py "$CRAFT_PART_INSTALL/bin/willitboot"
+      install -D -m 0644 man/willitboot.1 \
+        "$CRAFT_PART_INSTALL/usr/share/man/man1/willitboot.1"
+      install -D -m 0644 packaging/willitboot.conf.example \
+        "$CRAFT_PART_INSTALL/usr/share/doc/willitboot/willitboot.conf.example"
+    prime:
+      - bin/willitboot
+      - usr/share/man/man1/willitboot.1
+      - usr/share/doc/willitboot/willitboot.conf.example
+      - usr/bin/python3*
+      - usr/lib/python3*
+      - lib/*/libpython3*

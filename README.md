@@ -10,7 +10,9 @@ or 99%-full storage pool, a DKMS driver that was never built for the new kernel,
 an expired TLS certificate — and prints a plain-language
 verdict with a concrete fix hint for every problem it finds.
 
-It is **strictly read-only**: it never modifies your system. It is a
+Checks are **read-only**: they never modify your system. The only
+writes are explicit opt-ins (`--fix`, `--install-timer`) plus a
+run-history file (`--no-history` disables it). It is a
 single Python 3 file using only the standard library, so it runs on a
 bare install with no dependencies to fetch.
 
@@ -43,19 +45,25 @@ one command and answers one question: **will this machine come back?**
 
 ## Features
 
-- **13 checks** covering boot, storage, DKMS drivers, services, SSH access, network
-  config, certificates, and package state (full table below).
+- **18 checks** covering boot, storage, DKMS drivers, services, SSH access, network
+  config, certificates, SELinux/AppArmor, time sync, swap, RAID/LVM
+  config, boot dependencies, and package state (full table below).
 - **Three clear verdicts** — `SAFE TO REBOOT`, `RISKY`,
   `DO NOT REBOOT` — with matching exit codes, so scripts and cron jobs
   can gate a reboot on the result.
 - **A fix hint for every warning and critical finding**, written for a
   tired admin at 3 a.m.: the exact command or file to change.
-- **Read-only by design.** No file writes, no service restarts, no
-  package changes. Service configs are validated with each daemon's own
-  test mode (`sshd -t`, `nginx -t`, ...).
+- **Read-only checks.** No service restarts, no package changes.
+  Service configs are validated with each daemon's own test mode
+  (`sshd -t`, `nginx -t`, ...). Opt-in extras: `--fix` applies only
+  safe fixes with per-fix confirmation, `--install-timer` sets up a
+  daily check, `--notify` alerts by email/webhook/Telegram, and run
+  history shows new/resolved problems between runs.
 - **Graceful degradation.** A check that cannot run — missing tool,
   container environment, unreadable file — reports `SKIP` with the
   reason instead of guessing or crashing.
+- **Configurable** via `/etc/willitboot.conf` (disable checks, ignore
+  known false positives, tune thresholds) — see Configuration below.
 - **Machine-readable output** with `--json`, and a cron-friendly
   `--quiet` mode that prints only problems plus the verdict.
 - **Rescue mode** with `--root PATH`: check a disk mounted from a rescue
@@ -126,12 +134,12 @@ openSUSE/SLES, the rest work the same.
 
 ### Install the .deb
 
-Download `willitboot_0.4.0_all.deb` from the
+Download `willitboot_0.6.0_all.deb` from the
 [GitHub Releases page](https://github.com/shuvo-halder/willitboot/releases),
 then:
 
 ```bash
-sudo apt install ./willitboot_0.4.0_all.deb
+sudo apt install ./willitboot_0.6.0_all.deb
 sudo willitboot
 ```
 
@@ -159,11 +167,43 @@ cd willitboot
 python3 willitboot.py            # or: sudo python3 willitboot.py
 ```
 
+### Rescue mode with Docker
+
+No install on the sick machine — mount its root read-only and check
+it from a container:
+
+```bash
+docker run --rm -v /:/host:ro ghcr.io/shuvo-halder/willitboot --root /host
+```
+
+The image (`Dockerfile` in this repo, `python:3.12-slim` + the single
+script) never modifies `/host` in check mode. Filesystem/config
+checks (fstab, boot, SSH config, certs, ...) run against the mounted
+root; checks that need host tools, systemd or efivars degrade to
+`SKIP` inside the container. The same `--root` trick works from a
+rescue shell with a plain `python3 willitboot.py --root /mnt`.
+
+### Other distribution channels
+
+Packaging for more ecosystems lives in this repo; some channels need
+an owner account/review before they go live:
+
+| Channel | Status | Where |
+|---|---|---|
+| APT repo (Ubuntu/Debian/Kali) | **Live** | `docs/` (GitHub Pages) |
+| DNF/Zypper RPM repo (Fedora/RHEL/openSUSE) | **Live** | `docs/rpm/` |
+| GitHub Releases (.deb) | **Live** | Releases page |
+| AUR (Arch Linux) | Ready, not published | `packaging/aur/` — needs AUR account, `updpkgsums`, push to `ssh://aur@aur.archlinux.org/willitboot.git` |
+| Nix flake | Ready | `flake.nix` + `packaging/nix/` — `nix run github:shuvo-halder/willitboot` |
+| Snap (classic) | Ready, not published | `snap/snapcraft.yaml` — needs Snap Store account + classic-confinement approval |
+| Docker | Ready | `Dockerfile` — build/push to GHCR |
+| Shell completions | Shipped in .deb/.rpm/AUR/Nix | `completions/` (bash + zsh) |
+
 ### Build the .deb yourself
 
 ```bash
-make deb                 # builds dist/willitboot_0.4.0_all.deb
-sudo apt install ./dist/willitboot_0.4.0_all.deb
+make deb                 # builds dist/willitboot_0.6.0_all.deb
+sudo apt install ./dist/willitboot_0.6.0_all.deb
 ```
 
 ## Usage
@@ -173,8 +213,15 @@ sudo willitboot                  # full check
 willitboot --quiet               # warnings/critical only (cron-friendly)
 willitboot --json                # machine-readable output
 willitboot --only fstab,ssh      # run a subset of checks
+willitboot --config /path.conf   # config file (default /etc/willitboot.conf)
 willitboot --root /mnt           # check a disk mounted from a rescue system
 willitboot --no-color            # disable ANSI colors (auto-off when piped)
+sudo willitboot --fix            # apply SAFE fixes, confirming each one
+sudo willitboot --fix --yes      # apply safe fixes without prompting
+sudo willitboot --install-timer  # daily systemd timer + JSON log + notify
+willitboot --notify              # alert via [notify] config if not SAFE
+willitboot --history             # record run + diff vs previous run
+willitboot --no-history          # don't record this run in history
 willitboot --version
 willitboot --help
 ```
@@ -201,7 +248,7 @@ Real output against a demo rootfs with a dead data disk, a kernel
 missing its initrd, and SSH lockout risk:
 
 ```
-willitboot 0.4.0 — pre-reboot safety check
+willitboot 0.6.0 — pre-reboot safety check
 
 ✗ [fstab] Device UUID=9999-gone for /data missing, no 'nofail'
     systemd will wait ~90s then drop to emergency mode.
@@ -247,7 +294,7 @@ Real output in a container VM (boot-related checks skip gracefully —
 the host boots this system):
 
 ```
-willitboot 0.4.0 — pre-reboot safety check
+willitboot 0.6.0 — pre-reboot safety check
 
 – [fstab] fstab
     Empty /etc/fstab (container or GPT auto-discovery).
@@ -257,7 +304,7 @@ willitboot 0.4.0 — pre-reboot safety check
     No kernels in /boot and no grub.cfg/EFI — likely a container; host boots this system.
 – [efi] EFI / Secure Boot
     No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.
-✓ [disk] / 0% used (7629 MB free)
+✓ [disk] / 1% used (7584 MB free)
 – [storage] LVM/ZFS/mdadm health
     No pvs/zpool tools and no mdadm arrays found.
 ✓ [systemd] systemd units look sane
@@ -269,6 +316,13 @@ willitboot 0.4.0 — pre-reboot safety check
 ✓ [certs] 1 TLS certificate(s) valid 30+ days (soonest: ACCVRAIZ1 in 1468d)
 – [dkms] DKMS modules
     dkms not installed.
+ℹ [security] AppArmor profiles present but no apparmor.service unit (container/leftover profiles; not checked)
+– [time] Time synchronization
+    No chrony/timesyncd/ntp unit or config found.
+✓ [swap] Swap OK (0 fstab entries, 1 active)
+– [raidconf] mdadm/LVM config
+    No mdadm.conf, lvm.conf or md arrays found.
+✓ [bootdeps] Boot dependency basics OK
 ✓ [packages] dpkg database clean
 
 Verdict: SAFE TO REBOOT  (0 critical, 0 warning(s))
@@ -283,7 +337,7 @@ data — handy for monitoring, Ansible, or your own tooling:
 $ willitboot --json --only fstab,ssh
 {
   "tool": "willitboot",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "root": "/",
   "verdict": "SAFE TO REBOOT",
   "exit_code": 0,
@@ -354,6 +408,11 @@ suite works: fixture rootfs trees in temp directories.
 | `ssh` | sshd not enabled at boot; password authentication disabled with no `authorized_keys` anywhere (root + `/home/*`); `PermitRootLogin`/`PasswordAuthentication` summary (including `sshd_config.d` drop-ins) | Not enabled, or password-auth off + no keys = **critical** (lockout); no keys but password login available = info |
 | `network` | Netplan YAML structure: tab characters, duplicate mapping keys, unknown `renderer:` values, wrong `version:`; malformed `/etc/network/interfaces` lines; hostname missing from `/etc/hosts`; dangling/missing `/etc/resolv.conf` | Tabs or unknown renderer = **critical** (netplan fails, network may not come up); the rest = warnings |
 | `certs` | TLS certificate expiry in `/etc/letsencrypt/live`, `/etc/nginx/ssl`, `/etc/ssl/certs` (regular files only; CA-bundle symlinks skipped; scan capped at 200 files) | Expired or < 7 days left = **critical**; < 30 days = warning |
+| `security` | SELinux configured mode vs runtime mode (`/etc/selinux/config`, `getenforce`/enforce file); `/.autorelabel` pending relabel; AppArmor profiles present but `apparmor.service` not enabled; profile enforce/complain counts (`aa-status`) | `/.autorelabel` pending, config/runtime mode mismatch, AppArmor not enabled, all profiles complain-only = warning; permissive/disabled = info |
+| `time` | chrony/chronyd/systemd-timesyncd/ntp enabled at boot; NTP servers configured; `timedatectl` synchronization state | Config exists but no time service enabled, or clock not synchronized = warning; no explicit servers = info |
+| `swap` | fstab swap entries: partition UUID/device/swap-file existence; configured vs active (`/proc/swaps`) mismatch; zram; `vm.swappiness` extremes | Missing swap partition UUID = **critical**; missing swap file/device or configured-but-inactive = warning; no swap/zram/swappiness 0 or 100 = info |
+| `raidconf` | `mdadm.conf` ARRAY UUIDs vs live arrays (`mdadm --detail --scan`); running arrays with no mdadm.conf; LVM `global_filter`/`filter` reject patterns that could hide the root PV | Stale ARRAY entry, arrays without mdadm.conf, broad LVM reject filter = warning |
+| `bootdeps` | systemd `.mount` units whose `What=` device no longer exists; services wanting `network-online.target` with no wait-online service enabled; default target sanity | Missing mount device for `/`, `/boot`, `/var`, `/usr` = **critical**, other mounts = warning; network-online without wait-online, odd default target = warning; graphical default = info |
 | `packages` | `/var/run/reboot-required` (with the package list); `dpkg --audit` problems | dpkg problems = warning; reboot-required = info |
 
 Checks that cannot run (missing tool, container, not root, fixture
@@ -361,54 +420,125 @@ root) report `SKIP` with a reason instead of guessing. A `SKIP` never
 changes the verdict — but read the reasons: a skipped check is an
 unchecked risk.
 
+## Configuration
+
+Optional `/etc/willitboot.conf` (or `--config PATH`; in `--root` mode
+the default is `<root>/etc/willitboot.conf`). INI format — an invalid
+file produces a warning and defaults are used, it never crashes:
+
+```ini
+[checks]
+disable = dkms,certs
+
+[ignore]
+# substrings (case-insensitive); matching warnings/criticals are
+# downgraded to info with an "[ignored via config]" note
+patterns = duplicate mountpoint, graphical.target
+
+[thresholds]
+disk_warn = 90
+disk_critical = 98
+boot_warn_mb = 150
+boot_critical_mb = 50
+inode_warn = 85
+inode_critical = 95
+cert_warn_days = 30
+cert_critical_days = 7
+esp_warn_mb = 50
+esp_critical_mb = 10
+
+[notify]
+# Used by --notify / the daily timer; sent only when RISKY or
+# DO NOT REBOOT. Secrets live ONLY here — chmod 600 this file.
+email = admin@example.com
+smtp_host = localhost
+smtp_port = 25
+smtp_from = willitboot@example.com
+webhook_url = https://hooks.example.com/willitboot
+telegram_bot_token = 123456:ABC-DEF...
+telegram_chat_id = 123456789
+```
+
+A commented example ships as `willitboot.conf.example` in the
+documentation directory (`/usr/share/doc/willitboot/`). Packages never
+overwrite your `/etc/willitboot.conf`.
+
+## Safe auto-fixes: `--fix`
+
+Some findings have a trivially safe, reversible fix. `--fix` lists
+them first (dry-run), then asks before applying each one
+(`--yes` skips the prompts), and re-runs the checks afterwards:
+
+- `systemctl enable ssh`/`sshd` when SSH is not enabled at boot
+- `systemctl enable chrony`/`systemd-timesyncd`/`apparmor`
+- append `127.0.1.1 <hostname>` to `/etc/hosts`
+- `chmod 700 ~/.ssh`, `chmod 600 ~/.ssh/authorized_keys` when they are
+  group/world-writable (sshd StrictModes lockout)
+
+It **never** touches fstab, grub, kernels, or disks — those stay
+manual, with the fix hint printed. Run it with sudo; without root it
+warns and the fixes will likely fail.
+
 ## Run it on a schedule
 
-Catch problems *before* reboot day — a daily systemd timer:
-
-```ini
-# /etc/systemd/system/willitboot.service
-[Unit]
-Description=Pre-reboot safety check
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/willitboot --quiet
-```
-
-```ini
-# /etc/systemd/system/willitboot.timer
-[Unit]
-Description=Daily willitboot check
-[Timer]
-OnCalendar=daily
-Persistent=true
-[Install]
-WantedBy=timers.target
-```
+Catch problems *before* reboot day:
 
 ```bash
-sudo systemctl enable --now willitboot.timer
+sudo willitboot --install-timer    # daily timer, randomized delay
+sudo willitboot --uninstall-timer  # remove it
 ```
+
+This writes `willitboot.service` + `willitboot.timer`, enables the
+timer, and appends daily JSON results to `/var/log/willitboot.json`
+(running with `--quiet --json --notify`, so problems also alert — see
+below). In `--root` mode the units are written under that root and
+`systemctl` is skipped.
 
 Or cron:
 
 ```cron
-0 8 * * * root /usr/bin/willitboot --quiet || echo "willitboot found problems" | mail -s willitboot admin@example.com
+0 8 * * * root /usr/bin/willitboot --quiet --notify
+```
+
+## Notifications: `--notify`
+
+With a `[notify]` section in `/etc/willitboot.conf` (see
+Configuration), `--notify` sends a summary **only when the verdict is
+RISKY or DO NOT REBOOT** — email via SMTP (default localhost:25),
+a JSON POST to `webhook_url`, and/or a Telegram message
+(`telegram_bot_token` + `telegram_chat_id`). Secrets come from the
+config file only, never the command line; keep the file `chmod 600`.
+Notification failures are printed as warnings and never change the
+exit code.
+
+## History and diffs
+
+Each run is appended to `/var/lib/willitboot/history.jsonl` (capped
+at 90 runs) when writable; `--no-history` disables recording.
+`--history` additionally prints what changed since the previous run:
+
+```
+History diff vs 2026-12-23T14:00:00+00:00:
+  + new: certs: Certificate expiring soon: example.com
+  - resolved: ssh: sshd is NOT enabled at boot
 ```
 
 ## How it works
 
 - **One file, standard library only.** All logic lives in
-  `willitboot.py` (~1,550 lines). No pip packages, no config file, no
-  daemon, no network access.
+  `willitboot.py` (~2,400 lines). No pip packages, no daemon; one
+  optional config file. Network access happens only with `--notify`.
 - **Checks are small functions.** Each check receives a `Context`
   (root path, command runner, disk-usage functions — all injectable for
   tests) and returns a list of `Finding` objects with a severity, title,
   detail, and fix hint. Checks are registered in the `CHECKS` list.
-- **Read-only guarantee.** Checks only read files and run read-only
+- **Read-only checks.** Checks only read files and run read-only
   inspection commands (`systemctl --failed`, `dpkg --audit`, `pvs`,
   `zpool status`, daemon config tests, ...), each with a timeout. If a
   check crashes internally, it is reported as `SKIP` — a checker bug
-  must never crash the tool or block your reboot decision.
+  must never crash the tool or block your reboot decision. Writes
+  happen only via `--fix`/`--install-timer` (explicit, confirmed) and
+  the history file (`--no-history` to disable).
 - **Severity model.** `critical` = this can plausibly stop the machine
   booting or lock you out. `warn` = will probably boot, but something
   will be broken or degraded. `info`/`ok`/`skip` are informational.
@@ -467,7 +597,7 @@ thin-pool, ZFS space, UKI verification) is implemented as of v0.4.0.
 Ideas for later — not promises, contributions and discussion welcome:
 
 - GitHub Releases with prebuilt `.deb` downloads
-- A config file / `--watch` mode for continuous monitoring
+- A `--watch` mode for continuous monitoring
 - Sister tool: **apt-try** — trial-install packages that auto-remove if
   unused
 
@@ -496,7 +626,7 @@ make test
 python3 -m unittest discover -s tests -v
 ```
 
-The suite (104 tests at v0.4.0) uses fixture rootfs trees built in temp
+The suite (151 tests at v0.6.0) uses fixture rootfs trees built in temp
 directories (`make_root()` / `good_root()` in
 `tests/test_willitboot.py`), so tests never touch your real system.
 
@@ -528,6 +658,25 @@ GNUPGHOME=~/workspace/open-source/willitboot-apt-gnupg \
   packaging/update-rpm-repo.sh
 git add docs packaging/willitboot.spec && git commit -m "rpm repo: willitboot X.Y.Z" && git push
 ```
+
+### Maintainer: other channels (AUR / Nix / Snap / Docker)
+
+- **AUR**: `packaging/aur/PKGBUILD` + `.SRCINFO` are ready. Owner
+  action: create an AUR account, add an SSH key, clone
+  `ssh://aur@aur.archlinux.org/willitboot.git`, copy both files in,
+  run `updpkgsums` (replaces the `SKIP` checksum) and
+  `makepkg --printsrcinfo > .SRCINFO`, test `makepkg -si`, push.
+  The PKGBUILD header repeats these steps.
+- **Nix**: `flake.nix` exposes `packages.willitboot`/`apps.willitboot`
+  from `packaging/nix/default.nix`. The source hash is a placeholder
+  (`lib.fakeHash`); first `nix build` prints the real hash to paste
+  in. Users can then `nix run github:shuvo-halder/willitboot`.
+- **Snap**: `snap/snapcraft.yaml` uses classic confinement (host boot
+  state is invisible under strict confinement). Owner action: Snap
+  Store account, register the name, request classic-confinement
+  approval, then `snapcraft` + `snapcraft upload`.
+- **Docker**: `docker build -t ghcr.io/shuvo-halder/willitboot .`
+  and push to GHCR for the rescue-mode one-liner above.
 
 ### Adding a check
 
@@ -579,10 +728,15 @@ report into a regression test.
 
 ## Security
 
-- willitboot is read-only: it writes no files, changes no configuration,
-  restarts no services, and makes no network connections.
-- External commands are a fixed list of inspection/config-test commands
-  run with timeouts; no shell is involved.
+- Checks are read-only: they change no configuration, restart no
+  services, and make no network connections. Writes are limited to
+  `--fix` (safe fixes, confirmed per fix unless `--yes`),
+  `--install-timer`/`--uninstall-timer`, and the history file
+  (`--no-history` disables it). Network access happens only with
+  `--notify`, to the endpoints in your `[notify]` config.
+- External commands are a fixed list of inspection/config-test
+  commands run with timeouts; no shell is involved. `--fix` runs only
+  the fixed safe-fix commands attached to findings.
 - `--root` mode never runs host commands against the fixture rootfs.
 - JSON output includes file paths and config-derived names (hostnames,
   certificate names). Review before sharing publicly.

@@ -1,0 +1,45 @@
+#compdef willitboot
+# zsh completion for willitboot
+# Install: /usr/share/zsh/site-functions/_willitboot
+
+_willitboot_checks=(
+  'fstab:fstab UUIDs, duplicate mountpoints, nofail'
+  'crypttab:LUKS UUIDs in crypttab'
+  'boot:kernel/initrd pairing, grub.cfg references'
+  'efi:EFI BootOrder, Secure Boot, systemd-boot, UKI, ESP space'
+  'disk:disk and inode space'
+  'storage:LVM, ZFS, mdadm health and space'
+  'systemd:failed units, default target, ExecStart paths'
+  'services:daemon config tests (sshd/nginx/apache/bind/postfix)'
+  'ssh:SSH lockout risk at boot'
+  'network:netplan, hostname, resolv.conf'
+  'certs:TLS certificate expiry'
+  'dkms:DKMS modules built for running/pending kernel'
+  'security:SELinux/AppArmor state'
+  'time:time sync service and clock drift'
+  'swap:swap entries and zram'
+  'raidconf:mdadm.conf/LVM config consistency'
+  'bootdeps:boot-time service dependencies'
+  'packages:dpkg state, reboot-required'
+)
+
+_willitboot() {
+  _arguments -s \
+    '(-h --help)'{-h,--help}'[show help and exit]' \
+    '--json[machine-readable JSON output]' \
+    '--quiet[only warnings/critical + verdict (cron-friendly)]' \
+    '--no-color[disable ANSI colors]' \
+    '--root[check a mounted rootfs instead of /]:rootfs:_files -/' \
+    '--config[config file]:config file:_files' \
+    '*--only[comma-separated checks to run]:checks:_values -s , check $_willitboot_checks' \
+    '--fix[offer SAFE auto-fixes with per-fix confirmation]' \
+    '--yes[with --fix: apply all safe fixes without prompting]' \
+    '--install-timer[install daily systemd timer]' \
+    '--uninstall-timer[remove the daily systemd timer]' \
+    '--notify[notify via config if RISKY/DO NOT REBOOT]' \
+    '--history[record run and print diff vs previous run]' \
+    '--no-history[do not record this run in history]' \
+    '--version[show version and exit]'
+}
+
+_willitboot "$@"

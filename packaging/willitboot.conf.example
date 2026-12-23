@@ -1,0 +1,43 @@
+# willitboot configuration — copy to /etc/willitboot.conf and edit.
+# Everything is optional; without this file willitboot uses defaults.
+# An invalid file produces a warning and defaults are used — it never
+# crashes the tool.
+
+[checks]
+# Comma-separated checks to skip entirely.
+# Valid: fstab,crypttab,boot,efi,disk,storage,systemd,services,ssh,
+#        network,certs,dkms,security,time,swap,raidconf,bootdeps,packages
+# disable = dkms,certs
+
+[ignore]
+# Comma-separated substrings (case-insensitive) matched against a
+# finding's title+detail. Matching warnings/criticals are downgraded
+# to info with an "[ignored via config]" note. Use for known false
+# positives you have consciously accepted.
+# patterns = duplicate mountpoint, graphical.target
+
+[thresholds]
+# Numbers only. Defaults shown.
+# disk_warn = 90
+# disk_critical = 98
+# boot_warn_mb = 150
+# boot_critical_mb = 50
+# inode_warn = 85
+# inode_critical = 95
+# cert_warn_days = 30
+# cert_critical_days = 7
+# esp_warn_mb = 50
+# esp_critical_mb = 10
+
+[notify]
+# Used by --notify (and the daily timer): sent only when the verdict is
+# RISKY or DO NOT REBOOT. Secrets live ONLY in this file — never pass
+# them on the command line. Keep this file root-only if it holds a token:
+#   chmod 600 /etc/willitboot.conf
+# email = admin@example.com
+# smtp_host = localhost
+# smtp_port = 25
+# smtp_from = willitboot@example.com
+# webhook_url = https://hooks.example.com/willitboot
+# telegram_bot_token = 123456:ABC-DEF...
+# telegram_chat_id = 123456789

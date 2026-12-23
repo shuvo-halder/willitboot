@@ -30,7 +30,7 @@ mkdir -p "$REPO" "$ROOT/dist"
 TOP=$(mktemp -d)
 trap 'rm -rf "$TOP"' EXIT
 mkdir -p "$TOP/BUILD" "$TOP/RPMS" "$TOP/SOURCES" "$TOP/SPECS" "$TOP/SRPMS"
-cp willitboot.py man/willitboot.1 README.md LICENSE "$TOP/SOURCES/"
+cp willitboot.py man/willitboot.1 README.md LICENSE packaging/willitboot.conf.example completions/willitboot.bash completions/_willitboot "$TOP/SOURCES/"
 cp packaging/willitboot.spec "$TOP/SPECS/"
 rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/willitboot.spec" >/dev/null
 RPM=$(ls "$TOP"/RPMS/noarch/willitboot-"$VERSION"-*.noarch.rpm)
