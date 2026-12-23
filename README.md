@@ -6,7 +6,8 @@ Before you reboot a server, `willitboot` checks the things that actually
 stop machines from coming back — a stale UUID in `/etc/fstab`, a kernel
 without an initrd, a full `/boot`, a broken `sshd_config`, SSH not enabled
 at boot (the classic VPS lockout), an empty EFI BootOrder, a degraded
-storage pool, an expired TLS certificate — and prints a plain-language
+storage pool, a DKMS driver that was never built for the new kernel,
+an expired TLS certificate — and prints a plain-language
 verdict with a concrete fix hint for every problem it finds.
 
 It is **strictly read-only**: it never modifies your system. It is a
@@ -42,7 +43,7 @@ one command and answers one question: **will this machine come back?**
 
 ## Features
 
-- **12 checks** covering boot, storage, services, SSH access, network
+- **13 checks** covering boot, storage, DKMS drivers, services, SSH access, network
   config, certificates, and package state (full table below).
 - **Three clear verdicts** — `SAFE TO REBOOT`, `RISKY`,
   `DO NOT REBOOT` — with matching exit codes, so scripts and cron jobs
@@ -65,11 +66,11 @@ one command and answers one question: **will this machine come back?**
 
 ### Install the .deb
 
-Download `willitboot_0.2.0_all.deb` (GitHub Releases are coming; until
+Download `willitboot_0.3.0_all.deb` (GitHub Releases are coming; until
 then, build it yourself with `make deb`, see below), then:
 
 ```bash
-sudo apt install ./willitboot_0.2.0_all.deb
+sudo apt install ./willitboot_0.3.0_all.deb
 sudo willitboot
 ```
 
@@ -100,8 +101,8 @@ python3 willitboot.py            # or: sudo python3 willitboot.py
 ### Build the .deb yourself
 
 ```bash
-make deb                 # builds dist/willitboot_0.2.0_all.deb
-sudo apt install ./dist/willitboot_0.2.0_all.deb
+make deb                 # builds dist/willitboot_0.3.0_all.deb
+sudo apt install ./dist/willitboot_0.3.0_all.deb
 ```
 
 ## Usage
@@ -139,7 +140,7 @@ Real output against a demo rootfs with a dead data disk, a kernel
 missing its initrd, and SSH lockout risk:
 
 ```
-willitboot 0.2.0 — pre-reboot safety check
+willitboot 0.3.0 — pre-reboot safety check
 
 ✗ [fstab] Device UUID=9999-gone for /data missing, no 'nofail'
     systemd will wait ~90s then drop to emergency mode.
@@ -154,7 +155,7 @@ willitboot 0.2.0 — pre-reboot safety check
     Fix: Run: update-grub
 – [efi] EFI / Secure Boot
     No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.
-✓ [disk] / 0% used (508 MB free)
+✓ [disk] / 2% used (500 MB free)
 – [storage] LVM/ZFS health
     Not checked against a fixture root (needs live pvs/zpool).
 – [systemd] systemd units
@@ -170,6 +171,8 @@ willitboot 0.2.0 — pre-reboot safety check
 ✓ [network] Network config basics OK
 – [certs] TLS certificate expiry
     No local TLS certificates found in /etc/letsencrypt/live, /etc/nginx/ssl or /etc/ssl/certs.
+– [dkms] DKMS modules
+    Not checked against a fixture root (needs live dkms status).
 – [packages] Package state
     dpkg not available / fixture root.
 
@@ -183,7 +186,7 @@ Real output in a container VM (boot-related checks skip gracefully —
 the host boots this system):
 
 ```
-willitboot 0.2.0 — pre-reboot safety check
+willitboot 0.3.0 — pre-reboot safety check
 
 – [fstab] fstab
     Empty /etc/fstab (container or GPT auto-discovery).
@@ -193,7 +196,7 @@ willitboot 0.2.0 — pre-reboot safety check
     No kernels in /boot and no grub.cfg/EFI — likely a container; host boots this system.
 – [efi] EFI / Secure Boot
     No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.
-✓ [disk] / 0% used (7607 MB free)
+✓ [disk] / 0% used (7602 MB free)
 – [storage] LVM/ZFS/mdadm health
     No pvs/zpool tools and no mdadm arrays found.
 ✓ [systemd] systemd units look sane
@@ -203,6 +206,8 @@ willitboot 0.2.0 — pre-reboot safety check
     No sshd_config — SSH server not installed.
 ✓ [network] Network config basics OK
 ✓ [certs] 1 TLS certificate(s) valid 30+ days (soonest: ACCVRAIZ1 in 1468d)
+– [dkms] DKMS modules
+    dkms not installed.
 ✓ [packages] dpkg database clean
 
 Verdict: SAFE TO REBOOT  (0 critical, 0 warning(s))
@@ -217,7 +222,7 @@ data — handy for monitoring, Ansible, or your own tooling:
 $ willitboot --json --only fstab,ssh
 {
   "tool": "willitboot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "root": "/",
   "verdict": "SAFE TO REBOOT",
   "exit_code": 0,
@@ -253,7 +258,7 @@ willitboot --only fstab,boot,ssh
 ```
 
 Valid names: `fstab`, `crypttab`, `boot`, `efi`, `disk`, `storage`,
-`systemd`, `services`, `ssh`, `network`, `certs`, `packages`.
+`systemd`, `services`, `ssh`, `network`, `certs`, `dkms`, `packages`.
 
 ### Checking another rootfs: `--root`
 
@@ -279,9 +284,10 @@ suite works: fixture rootfs trees in temp directories.
 | `fstab` | `/etc/fstab` entries whose device (`UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, `/dev/...`) no longer exists; duplicate mountpoints; malformed lines; missing root entry | Missing root device or non-`nofail` mount = **critical**; missing swap or `nofail` mount = warning |
 | `crypttab` | LUKS entries in `/etc/crypttab` pointing at devices that no longer exist | Missing LUKS device = **critical** (boot stops waiting for it) |
 | `boot` | Kernels in `/boot` without a matching `initrd.img`; `grub.cfg` referencing deleted kernels/initrds; missing `grub.cfg`; newer kernel pending | Newest kernel without initrd, or default GRUB entry pointing at a missing kernel = **critical**; older-kernel problems = warning; pending kernel = info |
-| `efi` | EFI BootOrder/BootCurrent read directly from efivars; empty BootOrder; BootOrder entries that no longer exist; current entry missing from BootOrder; Secure Boot state. Legacy BIOS and containers skip cleanly | Empty BootOrder = **critical**; stale entries / unreadable efivars = warning; Secure Boot on/off = info |
+| `efi` | EFI BootOrder/BootCurrent read directly from efivars; empty BootOrder; stale BootOrder entries; Secure Boot state; systemd-boot loader entries verified against the ESP (`/boot/efi`, `/efi`, `/boot`): referenced kernel/initrd/EFI files must exist, `loader.conf` default must match an entry; ESP free space and filesystem type. Legacy BIOS and containers skip cleanly | Empty BootOrder, systemd-boot entry pointing at a missing kernel/initrd, ESP < 10 MB free = **critical**; stale entries, unmatched default, ESP < 50 MB free or non-vfat ESP = warning; Secure Boot on/off = info |
 | `disk` | Space and inode exhaustion on `/`, `/boot`, `/var` (deduplicated by device) | ≥98% full (or `/boot` < 50 MB free) = **critical**; ≥90% (or `/boot` < 150 MB) = warning; inodes ≥95% = critical, ≥85% = warning |
-| `storage` | LVM missing physical volumes, partial volume groups/logical volumes (via `pvs`/`vgs`/`lvs`); ZFS pools DEGRADED/FAULTED/UNAVAIL/OFFLINE or with data errors (via `zpool status`); degraded mdadm RAID (via `/proc/mdstat`) | Missing PV, FAULTED/UNAVAIL pool = **critical**; partial VG/LV, DEGRADED pool, degraded RAID = warning |
+| `storage` | LVM missing physical volumes, partial volume groups/logical volumes, thin-pool data/metadata usage (via `pvs`/`vgs`/`lvs`); ZFS pools DEGRADED/FAULTED/UNAVAIL/OFFLINE or with data errors (via `zpool status`); degraded mdadm RAID (via `/proc/mdstat`) | Missing PV, FAULTED/UNAVAIL pool, thin-pool data ≥98% or metadata ≥95% = **critical**; partial VG/LV, DEGRADED pool, degraded RAID, thin-pool data ≥90% or metadata ≥80% = warning |
+| `dkms` | DKMS modules (GPU/network/VirtualBox drivers) not built/installed for the running kernel or the pending kernel (newest in `/boot`); modules stuck in `added`/`built` state; `dkms status` errors | Module installed for other kernels but not the running/pending one = **critical** (driver breaks after reboot); added-only, built-not-installed, dkms errors = warning |
 | `systemd` | Currently failed units; enabled units whose `ExecStart` binary is gone; default target that is not multi-user/graphical; `systemd-analyze verify` errors on enabled units | All findings are warnings (they predict service failure, not boot failure) |
 | `services` | Config validity via each daemon's own test mode: `sshd -t`, `nginx -t`, `apache2ctl configtest`, `named-checkconf`, `postfix check` — only for services whose config exists | Broken `sshd` config = **critical**; other broken configs = warning |
 | `ssh` | sshd not enabled at boot; password authentication disabled with no `authorized_keys` anywhere (root + `/home/*`); `PermitRootLogin`/`PasswordAuthentication` summary (including `sshd_config.d` drop-ins) | Not enabled, or password-auth off + no keys = **critical** (lockout); no keys but password login available = info |
@@ -331,7 +337,7 @@ Or cron:
 ## How it works
 
 - **One file, standard library only.** All logic lives in
-  `willitboot.py` (~1,050 lines). No pip packages, no config file, no
+  `willitboot.py` (~1,350 lines). No pip packages, no config file, no
   daemon, no network access.
 - **Checks are small functions.** Each check receives a `Context`
   (root path, command runner, disk-usage functions — all injectable for
@@ -361,14 +367,19 @@ Or cron:
 
 Honest list — what willitboot does **not** do (yet):
 
-- The `efi` check reads efivars directly; it does not verify firmware
-  settings, systemd-boot loader entries, or that the EFI System
-  Partition filesystem is intact/has free space.
+- The `efi` check reads efivars and systemd-boot loader entries and
+  checks ESP free space, but it does not verify firmware settings or
+  that the ESP filesystem is intact (no fsck), and UKI auto-discovery
+  entries are not verified.
 - The netplan check is structural (tabs, duplicate keys, renderer,
   version), not a full YAML parse or `netplan generate` run. Duplicate
   keys inside list-item maps are not detected.
-- LVM/ZFS checks parse `pvs`/`vgs`/`lvs`/`zpool status` text output;
-  LVM thin-pool usage and ZFS snapshot space are not covered.
+- LVM/ZFS checks parse `pvs`/`vgs`/`lvs`/`zpool status` text output,
+  including LVM thin-pool data/metadata usage; ZFS snapshot space is
+  not covered. The `dkms` check parses `dkms status` text output and
+  cannot predict whether a module will *compile* against a future
+  kernel — only whether it is built/installed for the running and
+  pending kernels.
 - The certificate scan covers three common directories and the first
   certificate in each PEM file; chain/intermediate expiry is not
   checked, and the scan is capped at 200 files.
@@ -384,9 +395,8 @@ Honest list — what willitboot does **not** do (yet):
 
 Not yet implemented — contributions welcome (see below):
 
-- systemd-boot loader entry verification and ESP free-space check
-- DKMS module rebuild prediction for the pending kernel
-- LVM thin-pool usage and ZFS snapshot space
+- ZFS snapshot space
+- UKI (Unified Kernel Image) verification
 - GitHub Releases with prebuilt `.deb` downloads
 - Sister tool: **apt-try** — trial-install packages that auto-remove if
   unused
@@ -416,7 +426,7 @@ make test
 python3 -m unittest discover -s tests -v
 ```
 
-The suite (55 tests at v0.2.0) uses fixture rootfs trees built in temp
+The suite (85 tests at v0.3.0) uses fixture rootfs trees built in temp
 directories (`make_root()` / `good_root()` in
 `tests/test_willitboot.py`), so tests never touch your real system.
 
@@ -449,7 +459,7 @@ directories (`make_root()` / `good_root()` in
   below), even without a fix.
 - Fix-hint wording improvements, man page (`man/willitboot.1`) updates,
   or README corrections.
-- Roadmap items above: ESP free space, DKMS prediction, thin-pool usage.
+- Roadmap items above: ZFS snapshot space, UKI verification.
 
 ## Reporting false positives
 

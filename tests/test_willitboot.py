@@ -485,5 +485,209 @@ class TestNetplan(unittest.TestCase):
         self.assertIn("critical", severities(f))
 
 
+ESP_ENTRY = """title Ubuntu
+linux /vmlinuz-6.8.0-31-generic
+initrd /initrd.img-6.8.0-31-generic
+options root=UUID=root-uuid ro
+"""
+
+
+def esp_root(extra=None):
+    files = {
+        "boot/efi/loader/loader.conf": "default ubuntu.conf\ntimeout 3\n",
+        "boot/efi/loader/entries/ubuntu.conf": ESP_ENTRY,
+        "boot/efi/vmlinuz-6.8.0-31-generic": "k",
+        "boot/efi/initrd.img-6.8.0-31-generic": "i",
+    }
+    files.update(extra or {})
+    return good_root(files)
+
+
+class TestSystemdBootEsp(unittest.TestCase):
+    def test_healthy_esp_ok(self):
+        f = w.check_efi(ctx_for(esp_root()))
+        self.assertIn("ok", severities(f))
+        self.assertNotIn("warn", severities(f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_missing_initrd_on_esp_critical(self):
+        root = esp_root()
+        (root / "boot/efi/initrd.img-6.8.0-31-generic").unlink()
+        f = w.check_efi(ctx_for(root))
+        self.assertTrue(any(x.severity == "critical" and "initrd" in x.title for x in f))
+
+    def test_missing_kernel_on_esp_critical(self):
+        root = esp_root()
+        (root / "boot/efi/vmlinuz-6.8.0-31-generic").unlink()
+        f = w.check_efi(ctx_for(root))
+        self.assertIn("critical", severities(f))
+
+    def test_default_entry_missing_warn(self):
+        root = esp_root({"boot/efi/loader/loader.conf": "default gone.conf\n"})
+        f = w.check_efi(ctx_for(root))
+        self.assertTrue(any("default" in x.title and x.severity == "warn" for x in f))
+
+    def test_default_pattern_and_saved_ok(self):
+        for default in ("ubuntu*", "@saved", "ubuntu"):
+            root = esp_root({"boot/efi/loader/loader.conf": f"default {default}\n"})
+            f = w.check_efi(ctx_for(root))
+            self.assertNotIn("warn", severities(f), default)
+
+    def test_empty_entries_dir_warn(self):
+        root = good_root({"boot/efi/loader/entries": None})
+        f = w.check_efi(ctx_for(root))
+        self.assertIn("warn", severities(f))
+
+    def test_esp_almost_full_critical(self):
+        ctx = ctx_for(esp_root(),
+                      disk_usage=lambda p: (512 * 1024**2, 507 * 1024**2, 5 * 1024**2))
+        f = w.check_efi(ctx)
+        self.assertTrue(any(x.severity == "critical" and "ESP" in x.title for x in f))
+
+    def test_esp_low_space_warn(self):
+        ctx = ctx_for(esp_root(),
+                      disk_usage=lambda p: (512 * 1024**2, 482 * 1024**2, 30 * 1024**2))
+        f = w.check_efi(ctx)
+        self.assertTrue(any(x.severity == "warn" and "ESP" in x.title for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_esp_wrong_fstype_warn(self):
+        root = esp_root({"proc/mounts": "/dev/sda1 /boot/efi ext4 rw 0 0\n"})
+        f = w.check_efi(ctx_for(root))
+        self.assertTrue(any("not vfat" in x.title for x in f))
+
+    def test_esp_vfat_ok(self):
+        root = esp_root({"proc/mounts": "/dev/sda1 /boot/efi vfat rw 0 0\n"})
+        f = w.check_efi(ctx_for(root))
+        self.assertNotIn("warn", severities(f))
+
+    def test_no_esp_no_efi_skip(self):
+        f = w.check_efi(ctx_for(good_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_parse_loader_entry(self):
+        e = w.parse_loader_entry(ESP_ENTRY + "initrd /microcode.img\n")
+        self.assertEqual(e["title"], "Ubuntu")
+        self.assertEqual(e["linux"], "/vmlinuz-6.8.0-31-generic")
+        self.assertEqual(len(e["initrd"]), 2)
+
+
+DKMS_OK = "nvidia/535.54.03, 6.8.0-31-generic, x86_64: installed\n"
+DKMS_OLD_FORMAT = "virtualbox, 7.0.16, 6.8.0-31-generic, x86_64: installed\n"
+
+
+class TestDkms(unittest.TestCase):
+    def dkms_ctx(self, output, kernel="6.8.0-31-generic", root=None, rc=0, stderr=""):
+        return ctx_for(root or good_root(),
+                       runner=lambda argv, timeout: (rc, output, stderr),
+                       tools={"dkms"}, kernel=kernel)
+
+    def test_parse_new_and_old_format(self):
+        entries, errors = w.parse_dkms_status(DKMS_OK + DKMS_OLD_FORMAT)
+        self.assertEqual(errors, [])
+        self.assertEqual(entries[0]["module"], "nvidia")
+        self.assertEqual(entries[0]["kernel"], "6.8.0-31-generic")
+        self.assertEqual(entries[1]["module"], "virtualbox")
+        self.assertEqual(entries[1]["version"], "7.0.16")
+
+    def test_parse_added_only(self):
+        entries, _ = w.parse_dkms_status("nvidia, 535.54.03: added\n")
+        self.assertIsNone(entries[0]["kernel"])
+        self.assertEqual(entries[0]["state"], "added")
+
+    def test_installed_for_running_kernel_ok(self):
+        f = w.check_dkms(self.dkms_ctx(DKMS_OK))
+        self.assertEqual(severities(f), ["ok"])
+
+    def test_not_installed_for_running_kernel_critical(self):
+        f = w.check_dkms(self.dkms_ctx(
+            "nvidia/535.54.03, 6.5.0-14-generic, x86_64: installed\n"))
+        self.assertIn("critical", severities(f))
+        self.assertTrue(any("dkms install" in x.fix for x in f))
+
+    def test_not_installed_for_pending_kernel_critical(self):
+        # running 6.8 (module ok), but /boot has newer 6.9 pending
+        root = good_root({"boot/vmlinuz-6.9.0-1-generic": "k",
+                          "boot/initrd.img-6.9.0-1-generic": "i"})
+        f = w.check_dkms(self.dkms_ctx(DKMS_OK, root=root))
+        self.assertTrue(any(x.severity == "critical" and "pending" in x.title for x in f))
+
+    def test_added_only_warn(self):
+        f = w.check_dkms(self.dkms_ctx("nvidia, 535.54.03: added\n"))
+        self.assertEqual(severities(f), ["warn"])
+
+    def test_built_not_installed_warn(self):
+        f = w.check_dkms(self.dkms_ctx(
+            "nvidia/535.54.03, 6.8.0-31-generic, x86_64: built\n"))
+        self.assertEqual(severities(f), ["warn"])
+
+    def test_error_line_warn(self):
+        f = w.check_dkms(self.dkms_ctx(
+            DKMS_OK, stderr="Error! Bad return status for module build on kernel: 6.8.0-31-generic\n"))
+        self.assertIn("warn", severities(f))
+
+    def test_no_modules_skip(self):
+        f = w.check_dkms(self.dkms_ctx(""))
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_no_dkms_tool_skip(self):
+        ctx = ctx_for(good_root(), tools=set(), kernel="6.8.0-31-generic")
+        f = w.check_dkms(ctx)
+        self.assertEqual(severities(f), ["skip"])
+
+    def test_fixture_root_skip(self):
+        f = w.check_dkms(ctx_for(good_root()))
+        self.assertEqual(severities(f), ["skip"])
+
+
+LVS_THIN = """  pool0 vg0 thin-pool 92.50 45.00
+  data  vg0 linear
+  root  vg0 linear
+"""
+
+
+class TestThinPool(unittest.TestCase):
+    def test_parse_thin_only(self):
+        pools = w.parse_lvs_thin(LVS_THIN)
+        self.assertEqual(len(pools), 1)
+        self.assertEqual(pools[0]["lv"], "pool0")
+        self.assertEqual(pools[0]["data_percent"], 92.50)
+        self.assertEqual(pools[0]["metadata_percent"], 45.00)
+
+    def test_parse_blank_percents(self):
+        pools = w.parse_lvs_thin("  pool0 vg0 thin-pool\n")
+        self.assertIsNone(pools[0]["data_percent"])
+
+    def thin_ctx(self, thin_output):
+        def runner(argv, timeout):
+            if argv[0] == "lvs" and "--noheadings" in argv:
+                return (0, thin_output, "")
+            return {"pvs": (0, PVS_OK, ""), "vgs": (0, "", ""),
+                    "lvs": (0, "", ""), "zpool": (0, ZPOOL_OK, "")}[argv[0]]
+        return ctx_for(good_root(), runner=runner,
+                       tools={"pvs", "vgs", "lvs", "zpool"})
+
+    def test_data_warn_and_meta_ok(self):
+        f = w.check_storage(self.thin_ctx(LVS_THIN))
+        self.assertTrue(any("thin pool" in x.title and x.severity == "warn" for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_data_critical(self):
+        f = w.check_storage(self.thin_ctx("  pool0 vg0 thin-pool 99.10 10.00\n"))
+        self.assertIn("critical", severities(f))
+
+    def test_metadata_critical(self):
+        f = w.check_storage(self.thin_ctx("  pool0 vg0 thin-pool 50.00 96.00\n"))
+        self.assertTrue(any("metadata" in x.title and x.severity == "critical" for x in f))
+
+    def test_metadata_warn(self):
+        f = w.check_storage(self.thin_ctx("  pool0 vg0 thin-pool 50.00 85.00\n"))
+        self.assertTrue(any("metadata" in x.title and x.severity == "warn" for x in f))
+
+    def test_healthy_thin_pool_ok(self):
+        f = w.check_storage(self.thin_ctx("  pool0 vg0 thin-pool 40.00 10.00\n"))
+        self.assertEqual(severities(f), ["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

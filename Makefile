@@ -1,6 +1,6 @@
 PREFIX ?= /usr
 DESTDIR ?=
-VERSION := 0.2.0
+VERSION := 0.3.0
 
 .PHONY: all test install uninstall deb clean
 all:

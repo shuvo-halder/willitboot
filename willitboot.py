@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SEVERITIES = ("ok", "info", "skip", "warn", "critical")
 
@@ -40,6 +40,7 @@ class Context:
     statvfs: object = None         # callable(path) -> object with f_files/f_favail
     now: object = None             # datetime override (tests); default: utcnow
     tools: object = None           # set of tool names override (tests)
+    kernel: object = None          # running-kernel override (tests)
 
     @property
     def is_host(self):
@@ -252,7 +253,7 @@ def check_boot(ctx):
     if grub is None:
         if ctx.exists("sys/firmware/efi") or ctx.exists("boot/efi"):
             out.append(Finding("boot", "info", "No grub.cfg, EFI present",
-                               "May boot via systemd-boot/EFI stub — not verified here.", ""))
+                               "May boot via systemd-boot/EFI stub — see the efi check.", ""))
         else:
             out.append(Finding("boot", "warn", "No /boot/grub/grub.cfg",
                                "GRUB may show a rescue prompt instead of booting.",
@@ -635,21 +636,154 @@ def _read_bytes(path):
         return None
 
 
+ESP_CANDIDATES = ("boot/efi", "efi", "boot")
+
+
+def parse_loader_entry(text):
+    """systemd-boot entry: 'key value' lines (title/linux/initrd/efi/options)."""
+    entry = {"initrd": []}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, value = parts[0].lower(), parts[1].strip()
+        if key == "initrd":
+            entry["initrd"].append(value)
+        else:
+            entry[key] = value
+    return entry
+
+
+def parse_loader_conf(text):
+    conf = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            conf[parts[0].lower()] = parts[1].strip()
+    return conf
+
+
+def esp_fstype(ctx, mountpoint):
+    """Filesystem type of mountpoint from /proc/mounts, or None."""
+    mounts = ctx.read("proc/mounts")
+    if not mounts:
+        return None
+    for line in mounts.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == mountpoint:
+            return parts[2]
+    return None
+
+
+def check_systemd_boot(ctx):
+    """Verify systemd-boot loader entries and ESP free space.
+
+    Looks for loader/entries under the usual ESP mountpoints. Returns
+    [] when no ESP/systemd-boot layout is found at all.
+    """
+    import fnmatch
+    out = []
+    esp = None
+    esp_rel = None
+    for rel in ESP_CANDIDATES:
+        cand = ctx.p(rel)
+        if (cand / "loader/entries").is_dir() or (cand / "loader/loader.conf").is_file() \
+                or (cand / "EFI").is_dir():
+            esp, esp_rel = cand, rel
+            break
+    if esp is None:
+        return out
+    mountpoint = "/" + esp_rel
+    entries_dir = esp / "loader/entries"
+    entry_files = sorted(entries_dir.glob("*.conf")) if entries_dir.is_dir() else []
+    if entries_dir.is_dir() and not entry_files:
+        out.append(Finding("efi", "warn",
+                           f"systemd-boot entries dir {mountpoint}/loader/entries is empty",
+                           "systemd-boot will have nothing to boot (unless it auto-discovers UKIs).",
+                           "Run: bootctl install, or create an entry in loader/entries/"))
+    for ef in entry_files:
+        entry = parse_loader_entry(ef.read_text(errors="replace"))
+        label = entry.get("title") or ef.stem
+        for key in ("linux", "efi"):
+            ref = entry.get(key)
+            if ref and not (esp / ref.lstrip("/")).exists():
+                out.append(Finding("efi", "critical",
+                                   f"systemd-boot entry '{label}' references missing {key} file {ref}",
+                                   "That boot entry will fail — if it is the default, the machine may not boot.",
+                                   f"Reinstall the kernel/bootloader (kernel-install add / bootctl update) "
+                                   f"or fix {mountpoint}/loader/entries/{ef.name}"))
+        for ref in entry["initrd"]:
+            if not (esp / ref.lstrip("/")).exists():
+                out.append(Finding("efi", "critical",
+                                   f"systemd-boot entry '{label}' references missing initrd {ref}",
+                                   "Boot will likely fail to mount the root filesystem.",
+                                   f"Regenerate the initramfs (update-initramfs -c -k <version>) and copy it to the ESP, "
+                                   f"or fix {mountpoint}/loader/entries/{ef.name}"))
+    conf_text = None
+    conf_path = esp / "loader/loader.conf"
+    if conf_path.is_file():
+        conf_text = conf_path.read_text(errors="replace")
+    if conf_text is not None and entry_files:
+        default = parse_loader_conf(conf_text).get("default", "")
+        if default and default != "@saved":
+            names = [ef.name for ef in entry_files] + [ef.stem for ef in entry_files]
+            if not any(fnmatch.fnmatchcase(n, default) for n in names):
+                out.append(Finding("efi", "warn",
+                                   f"loader.conf default '{default}' matches no boot entry",
+                                   "systemd-boot will fall back to its own choice, which may not be the kernel you expect.",
+                                   f"Set 'default' in {mountpoint}/loader/loader.conf to an existing entry "
+                                   f"({', '.join(ef.stem for ef in entry_files)})"))
+    fstype = esp_fstype(ctx, mountpoint)
+    if fstype and fstype not in ("vfat", "fat", "msdos"):
+        out.append(Finding("efi", "warn",
+                           f"ESP at {mountpoint} is mounted as {fstype}, not vfat",
+                           "UEFI firmware can only read FAT filesystems; this may be the wrong partition mounted there.",
+                           "Check the ESP entry in /etc/fstab (should be vfat, umask=0077)"))
+    try:
+        total, used, free = ctx.usage(str(esp))
+        free_mb = free // (1024 * 1024)
+        if free_mb < 10:
+            out.append(Finding("efi", "critical",
+                               f"ESP {mountpoint} has only {free_mb} MB free",
+                               "The next kernel/bootloader update will fail to write to the ESP and may leave it unbootable.",
+                               f"Remove old kernels from {mountpoint} (keep the running + one fallback), then: bootctl update"))
+        elif free_mb < 50:
+            out.append(Finding("efi", "warn",
+                               f"ESP {mountpoint} has only {free_mb} MB free",
+                               "A kernel update (kernel + initrd) may not fit.",
+                               f"Remove old kernels from {mountpoint} before the next kernel update"))
+        elif entry_files:
+            out.append(Finding("efi", "ok",
+                               f"systemd-boot entries OK ({len(entry_files)} on {mountpoint}, {free_mb} MB ESP free)"))
+    except OSError:
+        pass
+    return out
+
+
 def check_efi(ctx):
+    out = check_systemd_boot(ctx)
     efi = ctx.p("sys/firmware/efi")
     if not efi.is_dir():
+        if out:
+            return out
         return [skip("efi", "EFI / Secure Boot",
                      "No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.")]
-    out = []
     efivars = efi / "efivars"
     try:
         efivars_empty = not efivars.is_dir() or not any(efivars.iterdir())
     except OSError:
         efivars_empty = True
     if efivars_empty:
-        return [Finding("efi", "warn", "EFI firmware present but efivars not readable",
-                        "Boot entries cannot be verified; efivarfs may not be mounted.",
-                        "mount -t efivarfs efivarfs /sys/firmware/efi/efivars, then: efibootmgr -v")]
+        out.append(Finding("efi", "warn", "EFI firmware present but efivars not readable",
+                           "Boot entries cannot be verified; efivarfs may not be mounted.",
+                           "mount -t efivarfs efivarfs /sys/firmware/efi/efivars, then: efibootmgr -v"))
+        return out
     order_data = _read_bytes(efivars / f"BootOrder-{EFI_GUID}")
     order = parse_efi_boot_order(order_data) if order_data is not None else None
     if order is None:
@@ -730,6 +864,31 @@ def parse_lvs(text):
     return lvs
 
 
+def parse_lvs_thin(text):
+    """Parse `lvs --noheadings -o lv_name,vg_name,segtype,data_percent,metadata_percent`.
+
+    Returns only thin pools, with data/metadata percent as floats
+    (None when lvs reports blank/'-' for an unused pool).
+    """
+    pools = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] != "thin-pool":
+            continue
+
+        def pct(i):
+            if i >= len(parts):
+                return None
+            try:
+                return float(parts[i])
+            except ValueError:
+                return None
+
+        pools.append({"lv": parts[0], "vg": parts[1],
+                      "data_percent": pct(3), "metadata_percent": pct(4)})
+    return pools
+
+
 def parse_zpool_status(text):
     """Parse `zpool status`: list of {pool, state, errors}."""
     pools = []
@@ -800,6 +959,33 @@ def check_storage(ctx):
                                        f"LVM logical volume '{lv['vg']}/{lv['lv']}' is partial",
                                        "Part of this LV is on a missing disk; it may not activate at boot.",
                                        "lvs -o +devices; restore/replace the missing PV"))
+            rc, stdout, _ = ctx.run(
+                ["lvs", "--noheadings", "-o",
+                 "lv_name,vg_name,segtype,data_percent,metadata_percent"],
+                timeout=15)
+            for pool in parse_lvs_thin(stdout):
+                name = f"{pool['vg']}/{pool['lv']}"
+                data, meta = pool["data_percent"], pool["metadata_percent"]
+                if data is not None and data >= 98:
+                    out.append(Finding("storage", "critical",
+                                       f"LVM thin pool '{name}' data is {data:.0f}% full",
+                                       "Thin volumes will start failing writes / go read-only; services may not start after reboot.",
+                                       f"Free space or extend: lvextend -L +10G {name} (delete old snapshots first)"))
+                elif data is not None and data >= 90:
+                    out.append(Finding("storage", "warn",
+                                       f"LVM thin pool '{name}' data is {data:.0f}% full",
+                                       "Thin-provisioned volumes can run out of real space without warning.",
+                                       f"Plan to extend: lvextend -L +10G {name}, or delete old snapshots"))
+                if meta is not None and meta >= 95:
+                    out.append(Finding("storage", "critical",
+                                       f"LVM thin pool '{name}' metadata is {meta:.0f}% full",
+                                       "A full metadata area can corrupt the pool and make volumes unusable.",
+                                       f"Extend metadata now: lvextend --poolmetadatasize +1G {name}"))
+                elif meta is not None and meta >= 80:
+                    out.append(Finding("storage", "warn",
+                                       f"LVM thin pool '{name}' metadata is {meta:.0f}% full",
+                                       "Metadata exhaustion corrupts thin pools; do not let it reach 100%.",
+                                       f"Extend metadata: lvextend --poolmetadatasize +1G {name}"))
     # ZFS
     if ctx.has_tool("zpool"):
         rc, stdout, _ = ctx.run(["zpool", "status"], timeout=20)
@@ -951,6 +1137,107 @@ def check_certs(ctx):
     return out
 
 
+# ---------------------------------------------------------------- DKMS modules
+def parse_dkms_status(text):
+    """Parse `dkms status` output (both old and new formats).
+
+    Old:  nvidia, 535.54.03, 6.8.0-31-generic, x86_64: installed
+    New:  nvidia/535.54.03, 6.8.0-31-generic, x86_64: installed
+    Added-only (no kernel):  nvidia, 535.54.03: added
+    Returns (entries, error_lines); entry = {module, version, kernel, state}.
+    """
+    entries, errors = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "error" in line.lower():
+            errors.append(line)
+            continue
+        head, sep, state = line.rpartition(":")
+        if not sep:
+            continue
+        state = state.strip().split()[0].lower() if state.strip() else ""
+        if state not in ("added", "built", "installed"):
+            continue
+        parts = [p.strip() for p in head.split(",")]
+        module = version = kernel = None
+        if "/" in parts[0]:
+            module, _, version = parts[0].partition("/")
+            rest = parts[1:]
+        elif len(parts) >= 2:
+            module, version, rest = parts[0], parts[1], parts[2:]
+        else:
+            continue
+        if rest:
+            kernel = rest[0]
+        entries.append({"module": module, "version": version,
+                        "kernel": kernel, "state": state})
+    return entries, errors
+
+
+def check_dkms(ctx):
+    if not ctx.is_host and ctx.tools is None:
+        return [skip("dkms", "DKMS modules",
+                     "Not checked against a fixture root (needs live dkms status).")]
+    if not ctx.has_tool("dkms"):
+        return [skip("dkms", "DKMS modules", "dkms not installed.")]
+    rc, stdout, stderr = ctx.run(["dkms", "status"], timeout=20)
+    entries, errors = parse_dkms_status(stdout + "\n" + stderr)
+    if rc != 0 and not entries:
+        first = (stderr or stdout).strip().splitlines()
+        return [Finding("dkms", "warn", "dkms status failed",
+                        first[0][:200] if first else f"exit code {rc}",
+                        "Run: dkms status — fix the reported problem before rebooting")]
+    if not entries and not errors:
+        return [skip("dkms", "DKMS modules", "No DKMS modules registered.")]
+    out = []
+    for err in errors[:3]:
+        out.append(Finding("dkms", "warn", "dkms reports an error", err[:200],
+                           "Run: dkms status; check /var/lib/dkms/<module>/build/make.log"))
+    running = ctx.kernel or platform.release()
+    targets = [running]
+    boot = ctx.p("boot")
+    if boot.is_dir():
+        kernels = sorted(p.name[len("vmlinuz-"):] for p in boot.glob("vmlinuz-*")
+                         if not p.name.endswith(".old"))
+        if kernels and kernels[-1] != running:
+            targets.append(kernels[-1])  # pending kernel after reboot
+    by_module = {}
+    for e in entries:
+        by_module.setdefault((e["module"], e["version"]), []).append(e)
+    for (module, version), mods in sorted(by_module.items()):
+        installed = {e["kernel"] for e in mods if e["state"] == "installed" and e["kernel"]}
+        built = {e["kernel"] for e in mods if e["state"] == "built" and e["kernel"]}
+        if not installed and not built:
+            out.append(Finding("dkms", "warn",
+                               f"DKMS module {module}/{version} is only 'added', not built/installed",
+                               "It will not load for any kernel after reboot.",
+                               f"dkms install {module}/{version} (check the build log if it fails)"))
+            continue
+        for target in targets:
+            if target in installed:
+                continue
+            label = "running" if target == running else "pending (newest in /boot)"
+            if target in built:
+                out.append(Finding("dkms", "warn",
+                                   f"DKMS module {module}/{version} built but not installed for {label} kernel {target}",
+                                   "The driver will be missing after reboot into that kernel.",
+                                   f"dkms install {module}/{version} -k {target}"))
+            elif installed or built:
+                out.append(Finding("dkms", "critical",
+                                   f"DKMS module {module}/{version} NOT installed for {label} kernel {target}",
+                                   f"Installed only for: {', '.join(sorted(installed | built))}. "
+                                   "The driver (GPU/network/VirtualBox...) will break after reboot.",
+                                   f"dkms install {module}/{version} -k {target} — if the build fails, "
+                                   "fix it or hold the kernel update before rebooting"))
+    if not any(f.severity in ("warn", "critical") for f in out):
+        names = ", ".join(f"{m}/{v}" for m, v in sorted(by_module))
+        out.append(Finding("dkms", "ok",
+                           f"DKMS module(s) installed for kernel {running}: {names}"))
+    return out
+
+
 CHECKS = [
     ("fstab", check_fstab),
     ("crypttab", check_crypttab),
@@ -963,6 +1250,7 @@ CHECKS = [
     ("ssh", check_ssh),
     ("network", check_network),
     ("certs", check_certs),
+    ("dkms", check_dkms),
     ("packages", check_packages),
 ]
 

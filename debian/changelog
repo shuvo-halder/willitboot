@@ -1,3 +1,17 @@
+willitboot (0.3.0) unstable; urgency=medium
+
+  * efi check extended: systemd-boot loader entries verified against
+    the ESP (missing kernel/initrd = critical, loader.conf default
+    must match an entry), ESP free space (warn <50 MB, critical
+    <10 MB) and ESP filesystem type.
+  * New dkms check: modules not installed for the running or pending
+    (newest in /boot) kernel = critical, added-only/built-only and
+    dkms errors = warning.
+  * storage check: LVM thin-pool data/metadata usage (data warn
+    >=90%, critical >=98%; metadata warn >=80%, critical >=95%).
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 16:20:00 +0600
+
 willitboot (0.2.0) unstable; urgency=medium
 
   * New efi check: EFI BootOrder/BootCurrent entries and Secure Boot
