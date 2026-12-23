@@ -2,7 +2,7 @@
 # Build a .deb without debhelper: stage files, write DEBIAN/control, dpkg-deb build.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION=0.3.0
+VERSION=0.4.0
 ARCH=all
 # Stage in /tmp: some filesystems force setgid dirs, which dpkg-deb rejects.
 STAGE="$(mktemp -d)/willitboot_${VERSION}_${ARCH}"
@@ -24,9 +24,9 @@ Homepage: https://github.com/shuvo-halder/willitboot
 Description: Pre-reboot safety checker for Ubuntu/Debian/Kali
  willitboot answers one question before you reboot a server: will it
  come back up? It checks fstab/crypttab UUIDs, kernel+initrd+grub, EFI
- BootOrder/Secure Boot, systemd-boot entries/ESP space,
- disk/inode space, LVM thin-pool/ZFS/mdadm health, DKMS modules,
- systemd units, sshd/nginx/apache/bind/postfix config validity,
+ BootOrder/Secure Boot, systemd-boot entries, UKI contents, ESP space,
+ disk/inode space, LVM thin-pool/ZFS pool+snapshot space/mdadm
+ health, DKMS modules, systemd units, sshd/nginx/apache/bind/postfix config validity,
  SSH lockout risk, network config, TLS cert expiry and dpkg
  state, then prints a plain-language verdict (SAFE / RISKY /
  DO NOT REBOOT) with a fix hint for every problem. Read-only.

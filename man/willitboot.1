@@ -1,4 +1,4 @@
-.TH WILLITBOOT 1 "December 2026" "willitboot 0.3.0" "User Commands"
+.TH WILLITBOOT 1 "December 2026" "willitboot 0.4.0" "User Commands"
 .SH NAME
 willitboot \- pre-reboot safety checker for Ubuntu/Debian/Kali
 .SH SYNOPSIS
@@ -9,9 +9,9 @@ willitboot \- pre-reboot safety checker for Ubuntu/Debian/Kali
 .B willitboot
 answers one question before you reboot a server: will it come back up?
 It checks fstab/crypttab device UUIDs, kernel + initrd + grub.cfg,
-EFI BootOrder/Secure Boot, systemd-boot loader entries and ESP
-free space, disk and inode space, LVM (incl. thin-pool usage)/ZFS/mdadm
-health, DKMS modules for the running/pending kernel, systemd units, sshd/nginx/apache/bind/postfix config
+EFI BootOrder/Secure Boot, systemd-boot loader entries, UKI
+(Unified Kernel Image) contents and ESP free space, disk and inode space, LVM (incl. thin-pool usage)/ZFS (incl.
+pool capacity, fragmentation and snapshot space)/mdadm health, DKMS modules for the running/pending kernel, systemd units, sshd/nginx/apache/bind/postfix config
 validity, SSH lockout risk, network config (incl. netplan structure),
 TLS certificate expiry and dpkg state, then prints a plain-language verdict (SAFE TO REBOOT / RISKY /
 DO NOT REBOOT) with a concrete fix hint for every problem.

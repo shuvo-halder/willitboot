@@ -689,5 +689,178 @@ class TestThinPool(unittest.TestCase):
         self.assertEqual(severities(f), ["ok"])
 
 
+ZPOOL_LIST_OK = "tank\t1099511627776\t329853488332\t769658139443\t30\t12\tONLINE\n"
+ZPOOL_LIST_FULL = "tank\t1099511627776\t1084479242240\t15032385536\t99\t85\tONLINE\n"
+ZFS_LIST_OK = ("tank\t329853488332\t769658139443\t102400\t1073741824\t/tank\n"
+               "tank/data\t200000000000\t769658139443\t199000000000\t536870912\t/tank/data\n")
+# snapshots hold ~40% of alloc (alloc=329853488332), dataset nearly out of avail
+ZFS_LIST_SNAP_HEAVY = (
+    "tank\t329853488332\t769658139443\t102400\t100000000000\t/tank\n"
+    "tank/data\t200000000000\t1000000000\t199000000000\t32000000000\t/tank/data\n")
+
+
+class TestZfsSpace(unittest.TestCase):
+    def test_parse_zpool_list(self):
+        pools = w.parse_zpool_list(ZPOOL_LIST_OK)
+        self.assertEqual(len(pools), 1)
+        self.assertEqual(pools[0]["pool"], "tank")
+        self.assertEqual(pools[0]["cap"], 30)
+        self.assertEqual(pools[0]["frag"], 12)
+        self.assertEqual(pools[0]["health"], "ONLINE")
+
+    def test_parse_zpool_list_garbage_ignored(self):
+        self.assertEqual(w.parse_zpool_list(ZPOOL_OK), [])
+        self.assertEqual(w.parse_zpool_list(""), [])
+        frag_dash = w.parse_zpool_list("tank\t1000\t100\t900\t10\t-\tONLINE\n")
+        self.assertIsNone(frag_dash[0]["frag"])
+
+    def test_parse_zfs_list(self):
+        ds = w.parse_zfs_list(ZFS_LIST_OK)
+        self.assertEqual([d["name"] for d in ds], ["tank", "tank/data"])
+        self.assertEqual(ds[1]["pool"], "tank")
+        self.assertEqual(ds[1]["usedbysnapshots"], 536870912)
+        self.assertEqual(w.parse_zfs_list("garbage line\n"), [])
+
+    def zfs_ctx(self, pool_list=ZPOOL_LIST_OK, zfs_list=ZFS_LIST_OK, tools=None):
+        def runner(argv, timeout):
+            if argv[:2] == ["zpool", "status"]:
+                return (0, ZPOOL_OK, "")
+            if argv[:2] == ["zpool", "list"]:
+                return (0, pool_list, "")
+            if argv[:2] == ["zfs", "list"]:
+                return (0, zfs_list, "")
+            return (0, "", "")
+        return ctx_for(good_root(), runner=runner,
+                       tools=tools if tools is not None else {"zpool", "zfs"})
+
+    def test_healthy_zfs_space_ok(self):
+        f = w.check_storage(self.zfs_ctx())
+        self.assertEqual(severities(f), ["ok"])
+
+    def test_pool_nearly_full_critical_and_frag_warn(self):
+        f = w.check_storage(self.zfs_ctx(pool_list=ZPOOL_LIST_FULL))
+        self.assertTrue(any("99% full" in x.title and x.severity == "critical" for x in f))
+        self.assertTrue(any("fragmentation" in x.title and x.severity == "warn" for x in f))
+
+    def test_pool_90_percent_warn(self):
+        full90 = ZPOOL_LIST_OK.replace("\t30\t", "\t92\t")
+        f = w.check_storage(self.zfs_ctx(pool_list=full90))
+        self.assertTrue(any("92% full" in x.title and x.severity == "warn" for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_snapshot_heavy_and_dataset_avail_warn(self):
+        f = w.check_storage(self.zfs_ctx(zfs_list=ZFS_LIST_SNAP_HEAVY))
+        self.assertTrue(any("Snapshots hold" in x.title and x.severity == "warn" for x in f))
+        self.assertTrue(any("almost no space" in x.title and x.severity == "warn" for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_no_zfs_tool_still_checks_pool_capacity(self):
+        f = w.check_storage(self.zfs_ctx(pool_list=ZPOOL_LIST_FULL, tools={"zpool"}))
+        self.assertIn("critical", severities(f))
+
+    def test_no_zpool_tool_skips(self):
+        f = w.check_storage(self.zfs_ctx(tools=set()))
+        self.assertEqual(severities(f), ["skip"])
+
+
+def make_pe(sections, pad_to=0):
+    """Minimal PE image bytes with the given section names (test fixture)."""
+    import struct as _s
+    pe_off = 0x80
+    opt_size = 240
+    header = bytearray(pe_off + 4 + 20 + opt_size + len(sections) * 40)
+    header[0:2] = b"MZ"
+    _s.pack_into("<I", header, 0x3C, pe_off)
+    header[pe_off:pe_off + 4] = b"PE\0\0"
+    _s.pack_into("<H", header, pe_off + 4 + 2, len(sections))
+    _s.pack_into("<H", header, pe_off + 4 + 16, opt_size)
+    table = pe_off + 4 + 20 + opt_size
+    for i, name in enumerate(sections):
+        raw = name.encode()[:8]
+        header[table + i * 40:table + i * 40 + len(raw)] = raw
+    data = bytes(header)
+    if pad_to > len(data):
+        data += b"\0" * (pad_to - len(data))
+    return data
+
+
+def uki_root(uki_bytes=None, extra=None, name="ubuntu-6.8.0.efi"):
+    root = esp_root(extra)
+    uki_dir = root / "boot/efi/EFI/Linux"
+    uki_dir.mkdir(parents=True, exist_ok=True)
+    if uki_bytes is not None:
+        (uki_dir / name).write_bytes(uki_bytes)
+    return root
+
+
+GOOD_UKI = make_pe([".text", ".osrel", ".cmdline", ".linux", ".initrd"],
+                   pad_to=8 * 1024 * 1024)
+
+
+class TestUki(unittest.TestCase):
+    def test_parse_pe_sections(self):
+        self.assertEqual(w.parse_pe_sections(GOOD_UKI),
+                         [".text", ".osrel", ".cmdline", ".linux", ".initrd"])
+        self.assertIsNone(w.parse_pe_sections(b"not a pe file at all......"))
+        self.assertIsNone(w.parse_pe_sections(b""))
+        self.assertIsNone(w.parse_pe_sections(b"MZ" + b"\0" * 10))
+
+    def test_healthy_uki_ok(self):
+        f = w.check_efi(ctx_for(uki_root(GOOD_UKI)))
+        self.assertTrue(any("UKI" in x.title and x.severity == "ok" for x in f))
+        self.assertNotIn("warn", severities(f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_empty_uki_critical(self):
+        f = w.check_efi(ctx_for(uki_root(b"")))
+        self.assertTrue(any("empty" in x.title and x.severity == "critical" for x in f))
+
+    def test_non_pe_uki_critical(self):
+        f = w.check_efi(ctx_for(uki_root(b"#!/bin/sh\necho not a uki\n" * 100)))
+        self.assertTrue(any("not a valid EFI" in x.title and x.severity == "critical"
+                            for x in f))
+
+    def test_uki_missing_kernel_critical(self):
+        bad = make_pe([".text", ".cmdline", ".initrd"], pad_to=8 * 1024 * 1024)
+        f = w.check_efi(ctx_for(uki_root(bad)))
+        self.assertTrue(any("no .linux" in x.title and x.severity == "critical" for x in f))
+
+    def test_uki_missing_initrd_and_cmdline_warn(self):
+        bad = make_pe([".text", ".linux"], pad_to=8 * 1024 * 1024)
+        f = w.check_efi(ctx_for(uki_root(bad)))
+        self.assertTrue(any("no .initrd" in x.title and x.severity == "warn" for x in f))
+        self.assertTrue(any("no .cmdline" in x.title and x.severity == "warn" for x in f))
+        self.assertNotIn("critical", severities(f))
+
+    def test_uki_only_esp_no_empty_entries_warn(self):
+        # No loader entries at all, but a UKI to auto-discover: not a warning.
+        root = good_root()
+        uki_dir = root / "boot/efi/EFI/Linux"
+        uki_dir.mkdir(parents=True)
+        (root / "boot/efi/loader/entries").mkdir(parents=True)
+        (uki_dir / "ubuntu.efi").write_bytes(GOOD_UKI)
+        f = w.check_efi(ctx_for(root))
+        self.assertNotIn("warn", severities(f))
+        self.assertTrue(any("UKI" in x.title and x.severity == "ok" for x in f))
+
+    def test_loader_entry_referencing_uki_verified_once(self):
+        entry = "title Ubuntu UKI\nefi /EFI/Linux/ubuntu-6.8.0.efi\n"
+        root = uki_root(b"", extra={
+            "boot/efi/loader/entries/ubuntu.conf": entry})
+        f = w.check_efi(ctx_for(root))
+        empties = [x for x in f if "empty (0 bytes)" in x.title]
+        self.assertEqual(len(empties), 1)
+
+    def test_default_matching_uki_name_ok(self):
+        root = uki_root(GOOD_UKI, extra={
+            "boot/efi/loader/loader.conf": "default ubuntu-6.8.0.efi\n"})
+        f = w.check_efi(ctx_for(root))
+        self.assertNotIn("warn", severities(f))
+
+    def test_no_uki_no_uki_finding(self):
+        f = w.check_efi(ctx_for(esp_root()))
+        self.assertFalse(any("UKI" in x.title for x in f))
+
+
 if __name__ == "__main__":
     unittest.main()

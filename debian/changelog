@@ -1,3 +1,17 @@
+willitboot (0.4.0) unstable; urgency=medium
+
+  * storage check: ZFS space — pool capacity (warn >=90%, critical
+    >=98%) and fragmentation (warn >=80%) via zpool list, dataset
+    available space and snapshot space share of the pool via
+    zfs list (usedbysnapshots).
+  * efi check: UKI (Unified Kernel Image) verification — images in
+    ESP/EFI/Linux (and loader entries pointing at them) are parsed
+    as PE files; empty/non-PE/no embedded .linux kernel = critical,
+    missing .initrd/.cmdline sections = warning. loader.conf
+    default may now match a UKI name.
+
+ -- Shuvo Halder <shuvo.halder1331@gmail.com>  Wed, 23 Dec 2026 16:45:00 +0600
+
 willitboot (0.3.0) unstable; urgency=medium
 
   * efi check extended: systemd-boot loader entries verified against

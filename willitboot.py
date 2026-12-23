@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 SEVERITIES = ("ok", "info", "skip", "warn", "critical")
 
@@ -681,6 +681,99 @@ def esp_fstype(ctx, mountpoint):
     return None
 
 
+def parse_pe_sections(data):
+    """Section names of a PE/COFF image (EFI binary), or None if not PE.
+
+    Minimal stdlib parse: MZ header -> e_lfanew -> PE signature ->
+    COFF header -> section table (40 bytes per section, 8-byte names).
+    A UKI is a PE image whose payload lives in named sections
+    (.linux, .initrd, .cmdline, .osrel, .uname, ...).
+    """
+    if not data or len(data) < 0x40 or data[:2] != b"MZ":
+        return None
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+        return None
+    coff = pe_off + 4
+    (num_sections,) = struct.unpack_from("<H", data, coff + 2)
+    (opt_size,) = struct.unpack_from("<H", data, coff + 16)
+    table = coff + 20 + opt_size
+    if num_sections > 96 or table + num_sections * 40 > len(data):
+        return None
+    names = []
+    for i in range(num_sections):
+        raw = data[table + i * 40:table + i * 40 + 8]
+        names.append(raw.split(b"\0", 1)[0].decode("ascii", "replace"))
+    return names
+
+
+def check_uki_file(path, display):
+    """Verify one Unified Kernel Image on the ESP. Returns findings.
+
+    Zero-byte / non-PE / no .linux section = critical (firmware or
+    systemd-boot cannot boot it). Missing .initrd/.cmdline = warn:
+    it may still boot (built-in drivers, entry options), but usually
+    the root filesystem will not mount.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return [Finding("efi", "critical", f"UKI {display} is unreadable",
+                        "systemd-boot auto-discovery will fail on this image.",
+                        "Regenerate it (ukify build / kernel-install add) or remove it from the ESP")]
+    if size == 0:
+        return [Finding("efi", "critical", f"UKI {display} is empty (0 bytes)",
+                        "A truncated UKI cannot boot; if it is the default entry the machine may not come back.",
+                        "Regenerate it (ukify build / kernel-install add) or remove it from the ESP")]
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(1024 * 1024)
+    except OSError:
+        head = b""
+    sections = parse_pe_sections(head)
+    if sections is None:
+        return [Finding("efi", "critical", f"UKI {display} is not a valid EFI (PE) image",
+                        "Firmware/systemd-boot cannot execute this file; it is corrupt or not a UKI.",
+                        "Regenerate it (ukify build / kernel-install add) or remove it from the ESP")]
+    out = []
+    if ".linux" not in sections:
+        out.append(Finding("efi", "critical",
+                           f"UKI {display} has no .linux section (no embedded kernel)",
+                           "This image contains no kernel to boot.",
+                           "Rebuild the UKI with ukify/kernel-install including the kernel image"))
+    if ".initrd" not in sections:
+        out.append(Finding("efi", "warn",
+                           f"UKI {display} has no .initrd section",
+                           "Without an initrd the root filesystem usually cannot be mounted "
+                           "(unless all storage drivers are built into the kernel).",
+                           "Rebuild the UKI including an initrd (ukify build --initrd=...)"))
+    if ".cmdline" not in sections:
+        out.append(Finding("efi", "warn",
+                           f"UKI {display} has no .cmdline section",
+                           "No embedded kernel command line (root=...); boot may fail to find the "
+                           "root filesystem unless a loader entry supplies options.",
+                           "Rebuild the UKI with a cmdline (ukify build --cmdline='root=UUID=... ro')"))
+    if size < 64 * 1024:
+        out.append(Finding("efi", "warn",
+                           f"UKI {display} is suspiciously small ({size} bytes)",
+                           "A real UKI (stub + kernel + initrd) is several MB; this looks truncated.",
+                           "Regenerate it (ukify build / kernel-install add)"))
+    if not out:
+        out.append(Finding("efi", "ok",
+                           f"UKI {display} OK (kernel + initrd + cmdline embedded, "
+                           f"{size // (1024 * 1024)} MB)"))
+    return out
+
+
+def find_ukis(esp):
+    """UKI files systemd-boot auto-discovers: ESP/EFI/Linux/*.efi."""
+    uki_dir = esp / "EFI" / "Linux"
+    if not uki_dir.is_dir():
+        return []
+    return sorted(p for p in uki_dir.iterdir()
+                  if p.is_file() and p.suffix.lower() == ".efi")
+
+
 def check_systemd_boot(ctx):
     """Verify systemd-boot loader entries and ESP free space.
 
@@ -702,11 +795,16 @@ def check_systemd_boot(ctx):
     mountpoint = "/" + esp_rel
     entries_dir = esp / "loader/entries"
     entry_files = sorted(entries_dir.glob("*.conf")) if entries_dir.is_dir() else []
-    if entries_dir.is_dir() and not entry_files:
+    ukis = find_ukis(esp)
+    if entries_dir.is_dir() and not entry_files and not ukis:
         out.append(Finding("efi", "warn",
                            f"systemd-boot entries dir {mountpoint}/loader/entries is empty",
-                           "systemd-boot will have nothing to boot (unless it auto-discovers UKIs).",
+                           "systemd-boot will have nothing to boot (no entries and no UKIs in EFI/Linux).",
                            "Run: bootctl install, or create an entry in loader/entries/"))
+    checked_ukis = set()
+    for uki in ukis:
+        checked_ukis.add(str(uki))
+        out.extend(check_uki_file(uki, f"{mountpoint}/EFI/Linux/{uki.name}"))
     for ef in entry_files:
         entry = parse_loader_entry(ef.read_text(errors="replace"))
         label = entry.get("title") or ef.stem
@@ -718,6 +816,13 @@ def check_systemd_boot(ctx):
                                    "That boot entry will fail — if it is the default, the machine may not boot.",
                                    f"Reinstall the kernel/bootloader (kernel-install add / bootctl update) "
                                    f"or fix {mountpoint}/loader/entries/{ef.name}"))
+            elif ref and key == "efi" and "/efi/linux/" in ("/" + ref.lstrip("/")).lower():
+                # Loader entry booting a UKI outside auto-discovery naming:
+                # verify the image itself, once.
+                uki_path = esp / ref.lstrip("/")
+                if str(uki_path) not in checked_ukis:
+                    checked_ukis.add(str(uki_path))
+                    out.extend(check_uki_file(uki_path, f"{mountpoint}{ref if ref.startswith('/') else '/' + ref}"))
         for ref in entry["initrd"]:
             if not (esp / ref.lstrip("/")).exists():
                 out.append(Finding("efi", "critical",
@@ -729,16 +834,18 @@ def check_systemd_boot(ctx):
     conf_path = esp / "loader/loader.conf"
     if conf_path.is_file():
         conf_text = conf_path.read_text(errors="replace")
-    if conf_text is not None and entry_files:
+    if conf_text is not None and (entry_files or ukis):
         default = parse_loader_conf(conf_text).get("default", "")
         if default and default != "@saved":
-            names = [ef.name for ef in entry_files] + [ef.stem for ef in entry_files]
+            names = ([ef.name for ef in entry_files] + [ef.stem for ef in entry_files]
+                     + [u.name for u in ukis] + [u.stem for u in ukis])
             if not any(fnmatch.fnmatchcase(n, default) for n in names):
+                known = [ef.stem for ef in entry_files] + [u.stem for u in ukis]
                 out.append(Finding("efi", "warn",
                                    f"loader.conf default '{default}' matches no boot entry",
                                    "systemd-boot will fall back to its own choice, which may not be the kernel you expect.",
                                    f"Set 'default' in {mountpoint}/loader/loader.conf to an existing entry "
-                                   f"({', '.join(ef.stem for ef in entry_files)})"))
+                                   f"({', '.join(known)})"))
     fstype = esp_fstype(ctx, mountpoint)
     if fstype and fstype not in ("vfat", "fat", "msdos"):
         out.append(Finding("efi", "warn",
@@ -910,6 +1017,53 @@ def parse_zpool_status(text):
     return pools
 
 
+def _zfs_num(value):
+    """Numeric field from `zpool/zfs list -Hp` (bytes or percent); '-' -> None."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_zpool_list(text):
+    """Parse `zpool list -Hp -o name,size,alloc,free,cap,frag,health`.
+
+    -H = no header, tab-separated; -p = exact numbers (bytes, percent).
+    """
+    pools = []
+    for line in text.splitlines():
+        parts = line.split("\t") if "\t" in line else line.split()
+        if len(parts) < 7:
+            continue
+        size, alloc, free, cap, frag = (_zfs_num(p) for p in parts[1:6])
+        if size is None or cap is None:
+            continue
+        pools.append({"pool": parts[0], "size": size, "alloc": alloc,
+                      "free": free, "cap": cap, "frag": frag,
+                      "health": parts[6]})
+    return pools
+
+
+def parse_zfs_list(text):
+    """Parse `zfs list -Hp -o name,used,avail,refer,usedbysnapshots,mountpoint`.
+
+    Byte counts as exact numbers; mountpoint may be '-'/'none'/'legacy'.
+    """
+    datasets = []
+    for line in text.splitlines():
+        parts = line.split("\t") if "\t" in line else line.split()
+        if len(parts) < 6:
+            continue
+        used, avail, refer, snap = (_zfs_num(p) for p in parts[1:5])
+        if used is None or avail is None:
+            continue
+        datasets.append({"name": parts[0], "pool": parts[0].split("/", 1)[0],
+                         "used": used, "avail": avail, "refer": refer,
+                         "usedbysnapshots": snap or 0,
+                         "mountpoint": parts[5]})
+    return datasets
+
+
 def check_storage(ctx):
     out = []
     checked = []
@@ -1013,6 +1167,62 @@ def check_storage(ctx):
                                    f"ZFS pool '{pool['pool']}' reports data errors",
                                    pool["errors"][:200],
                                    f"zpool status -v {pool['pool']}; restore affected files from backup"))
+        # ZFS space: pool capacity/fragmentation + dataset/snapshot usage.
+        # A pool at ~100% cannot write; services (and sometimes boot-time
+        # mounts/journal) fail after reboot even though the pool imports.
+        rc, stdout, _ = ctx.run(
+            ["zpool", "list", "-Hp", "-o", "name,size,alloc,free,cap,frag,health"],
+            timeout=20)
+        pool_space = {p["pool"]: p for p in parse_zpool_list(stdout)}
+        if pool_space and "ZFS" not in checked:
+            checked.append("ZFS")
+        for name, p in pool_space.items():
+            if p["cap"] >= 98:
+                out.append(Finding("storage", "critical",
+                                   f"ZFS pool '{name}' is {p['cap']:.0f}% full",
+                                   "Writes will fail (ENOSPC); services may not start after reboot and "
+                                   "ZFS performance collapses near 100%.",
+                                   f"Free space now: zfs list -o name,used,usedbysnapshots; "
+                                   f"destroy old snapshots (zfs destroy {name}/<dataset>@<snapshot>) or add a vdev"))
+            elif p["cap"] >= 90:
+                out.append(Finding("storage", "warn",
+                                   f"ZFS pool '{name}' is {p['cap']:.0f}% full",
+                                   "ZFS slows down sharply past ~90% and snapshots keep pinning freed blocks.",
+                                   f"Plan cleanup: zfs list -o name,used,usedbysnapshots; destroy old snapshots or expand the pool"))
+            if p["frag"] is not None and p["frag"] >= 80:
+                out.append(Finding("storage", "warn",
+                                   f"ZFS pool '{name}' fragmentation is {p['frag']:.0f}%",
+                                   "High fragmentation hurts write performance and can make free space hard to use.",
+                                   f"Free up space (destroy old snapshots) — there is no online defrag; "
+                                   f"check with: zpool list {name}"))
+        if ctx.has_tool("zfs"):
+            rc, stdout, _ = ctx.run(
+                ["zfs", "list", "-Hp", "-o",
+                 "name,used,avail,refer,usedbysnapshots,mountpoint"],
+                timeout=20)
+            datasets = parse_zfs_list(stdout)
+            snap_by_pool = {}
+            for ds in datasets:
+                snap_by_pool[ds["pool"]] = (snap_by_pool.get(ds["pool"], 0)
+                                            + ds["usedbysnapshots"])
+                total = ds["used"] + ds["avail"]
+                if total > 0 and ds["avail"] / total < 0.02 and ds["used"] > 0:
+                    out.append(Finding("storage", "warn",
+                                       f"ZFS dataset '{ds['name']}' has almost no space available "
+                                       f"({ds['avail'] / total * 100:.1f}% free)",
+                                       "Writes to this dataset will fail; if it holds /var, logs or a "
+                                       "service's data, that service may not start after reboot.",
+                                       f"Check quota/reservation and snapshots: zfs list -o name,used,avail,quota,usedbysnapshots {ds['name']}"))
+            for name, snap in snap_by_pool.items():
+                p = pool_space.get(name)
+                alloc = p["alloc"] if p else None
+                if alloc and snap >= 1024**3 and snap / alloc >= 0.30:
+                    out.append(Finding("storage", "warn",
+                                       f"Snapshots hold {snap / alloc * 100:.0f}% of ZFS pool '{name}' "
+                                       f"({snap / 1024**3:.1f} GiB)",
+                                       "Deleted data is not freeing space because snapshots pin it; "
+                                       "the pool will fill even if datasets look small.",
+                                       f"Review and destroy old snapshots: zfs list -t snapshot -o name,used -r {name}"))
     if checked and not any(f.severity in ("warn", "critical") for f in out):
         out.append(Finding("storage", "ok",
                            "Storage health OK (" + ", ".join(checked) + ")"))
