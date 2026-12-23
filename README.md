@@ -1,29 +1,107 @@
 # willitboot
 
-**Reboot dile system uthbe to?** — *Will it boot?*
+**Will it boot?** — a pre-reboot safety checker for Ubuntu, Debian, and Kali Linux.
 
-`willitboot` is a pre-reboot safety checker for Ubuntu / Debian / Kali.
-Before you reboot a server, it checks the things that actually stop
-machines from coming back — a stale UUID in `/etc/fstab`, a kernel
-without an initrd, a full `/boot`, a broken `sshd_config`, SSH not
-enabled at boot (the classic VPS lockout) — and gives a plain-language
-verdict with a fix hint for every problem.
+Before you reboot a server, `willitboot` checks the things that actually
+stop machines from coming back — a stale UUID in `/etc/fstab`, a kernel
+without an initrd, a full `/boot`, a broken `sshd_config`, SSH not enabled
+at boot (the classic VPS lockout), an empty EFI BootOrder, a degraded
+storage pool, an expired TLS certificate — and prints a plain-language
+verdict with a concrete fix hint for every problem it finds.
 
-It is **strictly read-only**: it never modifies your system.
-Python 3 standard library only, no dependencies.
+It is **strictly read-only**: it never modifies your system. It is a
+single Python 3 file using only the standard library, so it runs on a
+bare install with no dependencies to fetch.
 
-## Install
+Repository: <https://github.com/shuvo-halder/willitboot>
+
+## Why this exists
+
+Every sysadmin knows the pause before typing `reboot` on a remote
+machine. The reboot itself is rarely the problem — the problem is what
+changed since the last one:
+
+- A data disk was replaced weeks ago, but `/etc/fstab` still points at
+  the old UUID without `nofail`. systemd waits ~90 seconds, then drops
+  to emergency mode. On a VPS with no console access, you are locked out.
+- A kernel update installed `vmlinuz` but the initrd generation failed
+  (full `/boot` is a common cause). The new default boot entry cannot
+  mount the root filesystem.
+- Someone hardened SSH — `PasswordAuthentication no` — but never added
+  an `authorized_keys` file, or the `ssh` service was never enabled at
+  boot. The machine boots fine; you just cannot log in.
+- A config edit broke `nginx.conf` or `sshd_config`. The running daemon
+  keeps the old config in memory, so nothing looks wrong — until the
+  reboot, when the service refuses to start.
+- The EFI BootOrder was wiped by a firmware update, an LVM physical
+  volume disappeared, a ZFS pool went DEGRADED, or a Let's Encrypt
+  certificate quietly expired.
+
+None of these need a reboot to detect. `willitboot` checks them all in
+one command and answers one question: **will this machine come back?**
+
+## Features
+
+- **12 checks** covering boot, storage, services, SSH access, network
+  config, certificates, and package state (full table below).
+- **Three clear verdicts** — `SAFE TO REBOOT`, `RISKY`,
+  `DO NOT REBOOT` — with matching exit codes, so scripts and cron jobs
+  can gate a reboot on the result.
+- **A fix hint for every warning and critical finding**, written for a
+  tired admin at 3 a.m.: the exact command or file to change.
+- **Read-only by design.** No file writes, no service restarts, no
+  package changes. Service configs are validated with each daemon's own
+  test mode (`sshd -t`, `nginx -t`, ...).
+- **Graceful degradation.** A check that cannot run — missing tool,
+  container environment, unreadable file — reports `SKIP` with the
+  reason instead of guessing or crashing.
+- **Machine-readable output** with `--json`, and a cron-friendly
+  `--quiet` mode that prints only problems plus the verdict.
+- **Rescue mode** with `--root PATH`: check a disk mounted from a rescue
+  system before you reboot into it.
+- **Zero dependencies.** Python ≥ 3.8, standard library only, one file.
+
+## Quick start
+
+### Install the .deb
+
+Download `willitboot_0.2.0_all.deb` (GitHub Releases are coming; until
+then, build it yourself with `make deb`, see below), then:
 
 ```bash
 sudo apt install ./willitboot_0.2.0_all.deb
+sudo willitboot
 ```
 
-Or from source:
+Running with `sudo` is recommended: some checks (efivars, `sshd -t`,
+other users' `authorized_keys`) need root to read everything. Without
+root, those checks degrade to `SKIP` with an explanation rather than
+failing.
+
+### Install from source
 
 ```bash
-sudo make install        # installs /usr/bin/willitboot + man page
-make test                # run the unit tests
-make deb                 # build dist/willitboot_0.2.0_all.deb
+git clone https://github.com/shuvo-halder/willitboot.git
+cd willitboot
+sudo make install        # installs /usr/bin/willitboot + man page + docs
+sudo willitboot
+```
+
+`make uninstall` removes everything `make install` added.
+
+### Run without installing
+
+```bash
+git clone https://github.com/shuvo-halder/willitboot.git
+cd willitboot
+python3 willitboot.py            # or: sudo python3 willitboot.py
+```
+
+### Build the .deb yourself
+
+```bash
+make deb                 # builds dist/willitboot_0.2.0_all.deb
+sudo apt install ./dist/willitboot_0.2.0_all.deb
 ```
 
 ## Usage
@@ -32,18 +110,28 @@ make deb                 # build dist/willitboot_0.2.0_all.deb
 sudo willitboot                  # full check
 willitboot --quiet               # warnings/critical only (cron-friendly)
 willitboot --json                # machine-readable output
-willitboot --only fstab,ssh      # subset of checks
+willitboot --only fstab,ssh      # run a subset of checks
 willitboot --root /mnt           # check a disk mounted from a rescue system
-willitboot --quiet && systemctl reboot   # gate a scripted reboot
+willitboot --no-color            # disable ANSI colors (auto-off when piped)
+willitboot --version
+willitboot --help
+```
+
+Gate a scripted reboot on the verdict:
+
+```bash
+willitboot --quiet && systemctl reboot
 ```
 
 ### Exit codes
 
 | Code | Verdict | Meaning |
 |------|---------|---------|
-| 0 | SAFE TO REBOOT | No warnings or criticals |
-| 1 | RISKY | Warnings found; will probably boot |
-| 2 | DO NOT REBOOT | Critical problems; may not come back |
+| 0 | `SAFE TO REBOOT` | No warnings or criticals |
+| 1 | `RISKY` | Warnings found; will probably boot, but look first |
+| 2 | `DO NOT REBOOT` | Critical problems; may not come back |
+
+`info` and `skip` findings never affect the exit code.
 
 ### Example: a machine that would NOT come back
 
@@ -91,8 +179,8 @@ Fix the ✗ items before rebooting — this machine may not come back.
 
 ### Example: healthy run
 
-Real output in a container VM (boot checks skip gracefully — the host
-boots this system):
+Real output in a container VM (boot-related checks skip gracefully —
+the host boots this system):
 
 ```
 willitboot 0.2.0 — pre-reboot safety check
@@ -105,7 +193,7 @@ willitboot 0.2.0 — pre-reboot safety check
     No kernels in /boot and no grub.cfg/EFI — likely a container; host boots this system.
 – [efi] EFI / Secure Boot
     No /sys/firmware/efi — legacy BIOS boot (or container); nothing to verify.
-✓ [disk] / 0% used (7619 MB free)
+✓ [disk] / 0% used (7607 MB free)
 – [storage] LVM/ZFS/mdadm health
     No pvs/zpool tools and no mdadm arrays found.
 ✓ [systemd] systemd units look sane
@@ -120,25 +208,91 @@ willitboot 0.2.0 — pre-reboot safety check
 Verdict: SAFE TO REBOOT  (0 critical, 0 warning(s))
 ```
 
+### JSON output
+
+`--json` prints the verdict, exit code, and every finding as structured
+data — handy for monitoring, Ansible, or your own tooling:
+
+```bash
+$ willitboot --json --only fstab,ssh
+{
+  "tool": "willitboot",
+  "version": "0.2.0",
+  "root": "/",
+  "verdict": "SAFE TO REBOOT",
+  "exit_code": 0,
+  "findings": [
+    {
+      "check": "fstab",
+      "severity": "skip",
+      "title": "fstab",
+      "detail": "Empty /etc/fstab (container or GPT auto-discovery).",
+      "fix": ""
+    },
+    {
+      "check": "ssh",
+      "severity": "skip",
+      "title": "SSH access",
+      "detail": "No sshd_config — SSH server not installed.",
+      "fix": ""
+    }
+  ]
+}
+```
+
+Each finding has `check`, `severity` (`ok`, `info`, `skip`, `warn`, or
+`critical`), `title`, `detail`, and `fix`. The process exit code matches
+the `exit_code` field.
+
+### Running a subset: `--only`
+
+`--only` takes a comma-separated list of check names:
+
+```bash
+willitboot --only fstab,boot,ssh
+```
+
+Valid names: `fstab`, `crypttab`, `boot`, `efi`, `disk`, `storage`,
+`systemd`, `services`, `ssh`, `network`, `certs`, `packages`.
+
+### Checking another rootfs: `--root`
+
+`--root PATH` checks a mounted filesystem instead of `/` — for example,
+a server disk mounted from a rescue system, or a VM image you are about
+to boot:
+
+```bash
+sudo mount /dev/sda1 /mnt
+willitboot --root /mnt
+```
+
+In `--root` mode, checks read files under the given path and never run
+host commands against the fixture rootfs. Checks that fundamentally need
+the live system (LVM/ZFS tooling, `dpkg --audit`, service config tests,
+`systemctl`) report `SKIP` with the reason. This is also how the test
+suite works: fixture rootfs trees in temp directories.
+
 ## What it checks
 
-| Check | What can go wrong at reboot |
-|-------|------------------------------|
-| `fstab` | Missing UUID/LABEL devices, duplicate mountpoints, non-root mounts without `nofail` (90s wait → emergency mode), missing root entry |
-| `crypttab` | LUKS entries pointing at devices that no longer exist |
-| `boot` | Kernel without initrd, grub.cfg referencing deleted kernels, no grub.cfg, newer kernel pending |
-| `efi` | Empty/missing EFI BootOrder, BootOrder entries that no longer exist, current entry not in BootOrder, Secure Boot state (legacy BIOS skips cleanly) |
-| `disk` | `/`, `/boot`, `/var` space and inode exhaustion |
-| `storage` | LVM missing PVs / partial VGs and LVs, ZFS pools DEGRADED/FAULTED/UNAVAIL or with data errors, degraded mdadm RAID |
-| `systemd` | Failed units, enabled units whose ExecStart binary is gone, wrong default target, `systemd-analyze verify` errors |
-| `services` | `sshd -t`, `nginx -t`, `apache2ctl configtest`, `named-checkconf`, `postfix check` — only if installed |
-| `ssh` | sshd not enabled at boot, password auth off with no `authorized_keys` (lockout), PermitRootLogin summary |
-| `network` | Tabs in netplan YAML, duplicate netplan keys, unknown netplan renderer, malformed interfaces lines, hostname missing from /etc/hosts, dangling resolv.conf |
-| `certs` | TLS certificates in `/etc/letsencrypt/live`, `/etc/nginx/ssl`, `/etc/ssl/certs` expiring in <30 days (critical if expired/<7 days) |
-| `packages` | `/var/run/reboot-required`, `dpkg --audit` problems |
+| Check | What it catches | Severity examples |
+|-------|-----------------|-------------------|
+| `fstab` | `/etc/fstab` entries whose device (`UUID=`, `LABEL=`, `PARTUUID=`, `PARTLABEL=`, `/dev/...`) no longer exists; duplicate mountpoints; malformed lines; missing root entry | Missing root device or non-`nofail` mount = **critical**; missing swap or `nofail` mount = warning |
+| `crypttab` | LUKS entries in `/etc/crypttab` pointing at devices that no longer exist | Missing LUKS device = **critical** (boot stops waiting for it) |
+| `boot` | Kernels in `/boot` without a matching `initrd.img`; `grub.cfg` referencing deleted kernels/initrds; missing `grub.cfg`; newer kernel pending | Newest kernel without initrd, or default GRUB entry pointing at a missing kernel = **critical**; older-kernel problems = warning; pending kernel = info |
+| `efi` | EFI BootOrder/BootCurrent read directly from efivars; empty BootOrder; BootOrder entries that no longer exist; current entry missing from BootOrder; Secure Boot state. Legacy BIOS and containers skip cleanly | Empty BootOrder = **critical**; stale entries / unreadable efivars = warning; Secure Boot on/off = info |
+| `disk` | Space and inode exhaustion on `/`, `/boot`, `/var` (deduplicated by device) | ≥98% full (or `/boot` < 50 MB free) = **critical**; ≥90% (or `/boot` < 150 MB) = warning; inodes ≥95% = critical, ≥85% = warning |
+| `storage` | LVM missing physical volumes, partial volume groups/logical volumes (via `pvs`/`vgs`/`lvs`); ZFS pools DEGRADED/FAULTED/UNAVAIL/OFFLINE or with data errors (via `zpool status`); degraded mdadm RAID (via `/proc/mdstat`) | Missing PV, FAULTED/UNAVAIL pool = **critical**; partial VG/LV, DEGRADED pool, degraded RAID = warning |
+| `systemd` | Currently failed units; enabled units whose `ExecStart` binary is gone; default target that is not multi-user/graphical; `systemd-analyze verify` errors on enabled units | All findings are warnings (they predict service failure, not boot failure) |
+| `services` | Config validity via each daemon's own test mode: `sshd -t`, `nginx -t`, `apache2ctl configtest`, `named-checkconf`, `postfix check` — only for services whose config exists | Broken `sshd` config = **critical**; other broken configs = warning |
+| `ssh` | sshd not enabled at boot; password authentication disabled with no `authorized_keys` anywhere (root + `/home/*`); `PermitRootLogin`/`PasswordAuthentication` summary (including `sshd_config.d` drop-ins) | Not enabled, or password-auth off + no keys = **critical** (lockout); no keys but password login available = info |
+| `network` | Netplan YAML structure: tab characters, duplicate mapping keys, unknown `renderer:` values, wrong `version:`; malformed `/etc/network/interfaces` lines; hostname missing from `/etc/hosts`; dangling/missing `/etc/resolv.conf` | Tabs or unknown renderer = **critical** (netplan fails, network may not come up); the rest = warnings |
+| `certs` | TLS certificate expiry in `/etc/letsencrypt/live`, `/etc/nginx/ssl`, `/etc/ssl/certs` (regular files only; CA-bundle symlinks skipped; scan capped at 200 files) | Expired or < 7 days left = **critical**; < 30 days = warning |
+| `packages` | `/var/run/reboot-required` (with the package list); `dpkg --audit` problems | dpkg problems = warning; reboot-required = info |
 
-Checks that cannot run (missing tool, container, no root) report
-`SKIP` with a reason instead of guessing.
+Checks that cannot run (missing tool, container, not root, fixture
+root) report `SKIP` with a reason instead of guessing. A `SKIP` never
+changes the verdict — but read the reasons: a skipped check is an
+unchecked risk.
 
 ## Run it on a schedule
 
@@ -168,40 +322,169 @@ WantedBy=timers.target
 sudo systemctl enable --now willitboot.timer
 ```
 
-Or cron: `0 8 * * * root /usr/bin/willitboot --quiet || echo "willitboot found problems" | mail -s willitboot admin@example.com`
+Or cron:
 
-## Safety
+```cron
+0 8 * * * root /usr/bin/willitboot --quiet || echo "willitboot found problems" | mail -s willitboot admin@example.com
+```
 
-- Read-only: no file writes, no service restarts, no package changes.
-- Service config tests use each daemon's own test mode (`sshd -t`, `nginx -t`, ...).
-- Every external command runs with a timeout.
-- `--root` mode never runs host commands against the fixture rootfs.
+## How it works
+
+- **One file, standard library only.** All logic lives in
+  `willitboot.py` (~1,050 lines). No pip packages, no config file, no
+  daemon, no network access.
+- **Checks are small functions.** Each check receives a `Context`
+  (root path, command runner, disk-usage functions — all injectable for
+  tests) and returns a list of `Finding` objects with a severity, title,
+  detail, and fix hint. Checks are registered in the `CHECKS` list.
+- **Read-only guarantee.** Checks only read files and run read-only
+  inspection commands (`systemctl --failed`, `dpkg --audit`, `pvs`,
+  `zpool status`, daemon config tests, ...), each with a timeout. If a
+  check crashes internally, it is reported as `SKIP` — a checker bug
+  must never crash the tool or block your reboot decision.
+- **Severity model.** `critical` = this can plausibly stop the machine
+  booting or lock you out. `warn` = will probably boot, but something
+  will be broken or degraded. `info`/`ok`/`skip` are informational.
+  The verdict is the worst severity present.
+
+## Supported systems
+
+- **Ubuntu, Debian, Kali Linux** (and close Debian-family derivatives).
+- **Python ≥ 3.8** — the only dependency. The .deb declares
+  `Depends: python3 (>= 3.8)`, architecture `all`.
+- Works on bare metal, VMs, and VPSs. In containers, host-boot checks
+  skip gracefully and the remaining checks still run.
+- Legacy BIOS and UEFI systems are both supported; the `efi` check
+  skips cleanly on BIOS.
 
 ## Limitations
 
-- EFI check reads efivars directly; it does not verify firmware settings,
-  systemd-boot loader entries, or that the ESP filesystem is intact.
-- Netplan check is structural (tabs/duplicate keys/renderer), not a full
-  YAML parse or `netplan generate`.
-- LVM/ZFS checks parse `pvs`/`vgs`/`lvs`/`zpool status` output; thin-pool
-  usage and snapshot space are not covered yet.
-- Certificate scan covers the common directories and the first cert in
-  each PEM file; CA-bundle symlinks in `/etc/ssl/certs` are skipped
-  (managed by ca-certificates).
-- A SAFE verdict is not a guarantee — hardware can still fail. Keep backups.
+Honest list — what willitboot does **not** do (yet):
+
+- The `efi` check reads efivars directly; it does not verify firmware
+  settings, systemd-boot loader entries, or that the EFI System
+  Partition filesystem is intact/has free space.
+- The netplan check is structural (tabs, duplicate keys, renderer,
+  version), not a full YAML parse or `netplan generate` run. Duplicate
+  keys inside list-item maps are not detected.
+- LVM/ZFS checks parse `pvs`/`vgs`/`lvs`/`zpool status` text output;
+  LVM thin-pool usage and ZFS snapshot space are not covered.
+- The certificate scan covers three common directories and the first
+  certificate in each PEM file; chain/intermediate expiry is not
+  checked, and the scan is capped at 200 files.
+- `systemd-analyze verify` runs on at most the first 20 enabled units
+  defined in `/etc/systemd/system`.
+- SSH `authorized_keys` are looked up for root and `/home/*` only;
+  custom `AuthorizedKeysFile` paths are not followed.
+- A `SAFE TO REBOOT` verdict is not a guarantee — hardware can still
+  fail, and no checker sees everything. Keep backups and, for remote
+  machines, a console/rescue path.
 
 ## Roadmap
 
-- systemd-boot loader entry verification, ESP free-space check
+Not yet implemented — contributions welcome (see below):
+
+- systemd-boot loader entry verification and ESP free-space check
 - DKMS module rebuild prediction for the pending kernel
-- LVM thin-pool usage, ZFS snapshot space
-- Sister tool: **apt-try** — trial-install packages that auto-remove if unused
+- LVM thin-pool usage and ZFS snapshot space
+- GitHub Releases with prebuilt `.deb` downloads
+- Sister tool: **apt-try** — trial-install packages that auto-remove if
+  unused
+
+## Contributing
+
+Contributions are welcome — new checks, false-positive fixes, better fix
+hints, documentation, and test fixtures from real-world setups are all
+valuable. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide; the
+short version:
+
+### Development setup
+
+```bash
+git clone https://github.com/shuvo-halder/willitboot.git
+cd willitboot
+python3 willitboot.py --help     # no build step, no dependencies
+```
+
+You need Python ≥ 3.8 and git. Nothing else.
+
+### Run the tests
+
+```bash
+make test
+# equivalent to:
+python3 -m unittest discover -s tests -v
+```
+
+The suite (55 tests at v0.2.0) uses fixture rootfs trees built in temp
+directories (`make_root()` / `good_root()` in
+`tests/test_willitboot.py`), so tests never touch your real system.
+
+### Adding a check
+
+1. Write `check_<name>(ctx)` in `willitboot.py`, returning a list of
+   `Finding` objects. Read files through `ctx.read()` / `ctx.p()` so
+   `--root` fixtures work, and run external commands through `ctx.run()`
+   with a timeout.
+2. Register it in the `CHECKS` list (order there is output order).
+3. Add fixture-based tests: at minimum a healthy case, a broken case
+   with the expected severity, and a "cannot run" case that must `SKIP`.
+4. Run `make test` and try the tool against your own machine.
+
+### Ground rules
+
+- **Read-only, always.** A check must never modify the system.
+- **Standard library only.** No pip dependencies; it must run on a bare
+  Ubuntu/Debian/Kali install.
+- **Degrade gracefully.** Missing tools/root/files ⇒ `SKIP` with a
+  reason, never a crash or a false critical.
+- **Every warning/critical needs a fix hint** a tired admin at 3 a.m.
+  can act on without searching the web.
+
+### Good first contributions
+
+- A check for something that once stopped *your* machine booting —
+  fixture test included.
+- False-positive reports with a fixture that reproduces them (see
+  below), even without a fix.
+- Fix-hint wording improvements, man page (`man/willitboot.1`) updates,
+  or README corrections.
+- Roadmap items above: ESP free space, DKMS prediction, thin-pool usage.
+
+## Reporting false positives
+
+A false critical is the worst bug this tool can have — it teaches people
+to ignore the verdict. If willitboot flags something that is actually
+fine on your system, please open an issue with:
+
+1. The full output (`sudo willitboot --json` is ideal — it contains no
+   secrets, but skim it before posting).
+2. Your distro and version (`lsb_release -a`), and whether it is bare
+   metal, VM, VPS, or container.
+3. The relevant config snippet (e.g. the `fstab` line, netplan file)
+   with anything private removed.
+4. Why the flagged setup is actually safe to reboot.
+
+If you can, add a fixture test that reproduces it — that turns the
+report into a regression test.
+
+## Security
+
+- willitboot is read-only: it writes no files, changes no configuration,
+  restarts no services, and makes no network connections.
+- External commands are a fixed list of inspection/config-test commands
+  run with timeouts; no shell is involved.
+- `--root` mode never runs host commands against the fixture rootfs.
+- JSON output includes file paths and config-derived names (hostnames,
+  certificate names). Review before sharing publicly.
 
 ## Author
 
-Shuvo Halder — system engineer running Linux, Kubernetes and ISP
-infrastructure in Dhaka, Bangladesh.
+**Shuvo Halder** ([@shuvo-halder](https://github.com/shuvo-halder)) —
+system engineer working with Linux, Kubernetes, and ISP infrastructure
+in Dhaka, Bangladesh.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Use it, fork it, ship it in your images;
+attribution appreciated.

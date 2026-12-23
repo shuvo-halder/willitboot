@@ -1036,8 +1036,13 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=f"willitboot {__version__}")
     args = ap.parse_args(argv)
 
-    ctx = Context(root=Path(args.root))
     only = set(args.only.split(",")) if args.only else None
+    if only:
+        unknown = only - {n for n, _ in CHECKS}
+        if unknown:
+            ap.error(f"unknown check(s): {','.join(sorted(unknown))} "
+                     f"(valid: {','.join(n for n, _ in CHECKS)})")
+    ctx = Context(root=Path(args.root))
     findings = run_checks(ctx, only=only)
     v, code = verdict(findings)
 
