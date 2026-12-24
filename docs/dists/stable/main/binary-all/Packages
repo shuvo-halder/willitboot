@@ -1,3 +1,23 @@
+Package: apt-try
+Version: 0.3.0
+Architecture: all
+Maintainer: Shuvo Halder <shuvo.halder1331@gmail.com>
+Depends: python3 (>= 3.8), apt, dpkg
+Filename: pool/main/a/apt-try/apt-try_0.3.0_all.deb
+Size: 21344
+MD5sum: c11fea4fd0e2d0693faca976b8308a03
+SHA1: a4e20b8105dc24999d9017fd19501049bb94c67a
+SHA256: 2c37d987aeae60f1cb6a1e4fea951c265935f57949d54c7b5d4f73078fafd0d9
+Section: admin
+Priority: optional
+Homepage: https://github.com/shuvo-halder/apt-try
+Description: Trial apt installs that auto-purge if you don't keep them
+ apt-try install <pkg> installs a package for a trial period
+ (default 7 days). If you never run apt-try keep, the package and
+ everything it pulled in are purged automatically by a daily systemd
+ timer. Packages that existed before the trial, or that you marked
+ manual since, are never purged.
+
 Package: willitboot
 Version: 0.6.0
 Architecture: all
