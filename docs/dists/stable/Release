@@ -5,13 +5,13 @@ Codename: stable
 Architectures: all
 Components: main
 Description: willitboot APT repository - pre-reboot safety checker for Ubuntu/Debian/Kali
-Date: Mon, 28 Dec 2026 05:30:54 +0000
+Date: Mon, 28 Dec 2026 06:28:02 +0000
 MD5Sum:
- 48743f75d6b0fa5d598c9940ec18545d             2014 main/binary-all/Packages
- 4a5b6e77cd6214b8931c49dad478f40b             1153 main/binary-all/Packages.gz
+ 50b74c766d057437601de9aecc95360e             1196 main/binary-all/Packages
+ cc8282c9359afed0011640c6290c7860              818 main/binary-all/Packages.gz
 SHA1:
- b87ecdab9452e8279eeb3040d87f9f134ff1e1ff             2014 main/binary-all/Packages
- 7aaa8c9dc2ee3ea44a74b06f57c9667bbf807eee             1153 main/binary-all/Packages.gz
+ 60195777f554a995969599b76f698fbcb7276b08             1196 main/binary-all/Packages
+ 3aa77e3c1c29fbfd3943c441353d87dc7faf4e89              818 main/binary-all/Packages.gz
 SHA256:
- 1be05ad3cdc4f27217f21be7631f6e7f93c5d9831705b5679ee4d6a14ddf478d             2014 main/binary-all/Packages
- 196edd016fe8c5afc98510de280c6918f066433548094c8ee094d8641217f773             1153 main/binary-all/Packages.gz
+ 9702035562d084929baac28c2d8328baf8b19bb2ebf200947814049f1e73edcd             1196 main/binary-all/Packages
+ 44cc6ee66af48d2e11bdcaebd5e73521e95a3df98ef20befabfef1a4da92ba61              818 main/binary-all/Packages.gz
